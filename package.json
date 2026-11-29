@@ -1,11 +1,14 @@
 {
-  "name": "mcp-audit",
+  "name": "audit-mcp",
   "version": "0.1.0",
-  "description": "Security auditor for MCP (Model Context Protocol) servers — static source scans and live tool-list introspection.",
+  "description": "Security auditor for MCP (Model Context Protocol) servers — static source scans, live tool-list introspection, drift detection, and dynamic probing.",
   "type": "module",
   "bin": {
-    "mcp-audit": "./dist/cli.js"
+    "audit-mcp": "./dist/cli.js"
   },
+  "files": [
+    "dist"
+  ],
   "main": "./dist/index.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -14,9 +17,22 @@
     "test": "npm run build && node --test"
   },
   "license": "MIT",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "security",
+    "audit",
+    "scanner",
+    "cli",
+    "sarif"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/petrusdunker-prog/mcp-audit.git"
+  },
+  "homepage": "https://github.com/petrusdunker-prog/mcp-audit#readme",
+  "bugs": {
+    "url": "https://github.com/petrusdunker-prog/mcp-audit/issues"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
