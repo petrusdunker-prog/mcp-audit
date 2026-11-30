@@ -1,0 +1,38 @@
+name: Release
+
+# Pushing a tag like v0.4.0 publishes that version to npm.
+#
+# Uses npm trusted publishing (OIDC): no npm token is stored anywhere. npm
+# only accepts the publish because it comes from THIS workflow in THIS repo,
+# as configured on npmjs.com (package settings > Trusted publisher). The
+# package also gets a provenance statement linking it to this exact commit.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write # lets npm verify the run is this workflow
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24" # npm 11.5+ is needed for trusted publishing
+          registry-url: "https://registry.npmjs.org"
+      - run: git config --global user.email ci@example.com && git config --global user.name ci
+      - run: npm ci
+      - run: npm test
+      - name: Tag must match package.json
+        run: |
+          v="v$(node -p "require('./package.json').version")"
+          if [ "$v" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match package.json version $v" >&2
+            exit 1
+          fi
+      - run: npm publish --access public

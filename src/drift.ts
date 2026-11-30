@@ -22,7 +22,7 @@ export interface DriftSummary {
 export interface DriftReport {
   /** What was scanned this time. */
   target: string;
-  mode: "source" | "live";
+  mode: AuditReport["mode"];
   /** What the baseline was originally scanned against — surfaced so a
    *  mismatch (diffing against a baseline from a different target) is at
    *  least visible, not silently misleading. */

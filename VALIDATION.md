@@ -259,3 +259,148 @@ tools, 1 probed), `server-sequential-thinking` (1 tool, 0 probed — no
 read-only-named tools at all). One genuine, correctly-scoped finding
 (`get-header-params`'s weak string validation); zero remaining false
 positives after the fix above.
+
+## Re-run for v0.1.1 (Phase 10: no false all-clears)
+
+Phase 10 changed how several checks decide "clean" (OSV failures, live
+connection failures, scan limits, probe safety, per-endpoint auth, CLI
+validation), so the sample was re-drawn the same way and both versions were
+run side by side.
+
+- Sample: same method as above (every 280th unique `github.com/<org>/<repo>`
+  link in punkpeye/awesome-mcp-servers, official org and aggregators
+  excluded). The list has grown to 5,133 links, so this is a new set of 19
+  repos, all of which cloned.
+- Each repo scanned with the published v0.1.0 and with v0.1.1, live OSV.
+
+| | Critical | High | Medium |
+|---|---|---|---|
+| v0.1.0 | 2 | 9 | 33 |
+| v0.1.1 | 2 | 9 | 34 |
+
+18 of 19 repos produced identical non-info findings. The one difference
+(`telleroutlook/agentkit-js`) was a v0.1.0 **false all-clear**: its CLI
+starts an HTTP dashboard with `createServer((req, res) => ...)` and
+`listen(port)` (all interfaces, no credential check), but v0.1.0 reported
+"auth found" because unrelated example files mention API keys. v0.1.1 ties
+the verdict to the endpoint file and reports it as `auth.http-auth-unclear`.
+
+A second comparison on 8 well-known repos (modelcontextprotocol/servers,
+typescript-sdk, github-mcp-server, playwright-mcp, mcp-playwright,
+supabase-mcp, context7, mcp-server-cloudflare) found three more v0.1.0
+mistakes, each now covered by a test in `test/auth-scoping.test.mjs`:
+
+- **supabase-mcp**: outbound `Authorization: Bearer ${accessToken}` (calling
+  Supabase's API) counted as the server's own auth. The published server is
+  stdio-only; the only HTTP listener is a dev mock.
+- **playwright-mcp**: the only HTTP server is in `tests/`, which v0.1.0
+  treated as the product.
+- **mcp-playwright**: reported "auth found"; actually loopback-bound with no
+  credential (now MEDIUM), plus a separate metrics server listening on all
+  interfaces with no auth (now HIGH, `src/monitoring/system.ts`).
+
+## v0.2.0 (Phase 11: leak coverage)
+
+Every Phase 11 step was checked against real code before moving on:
+
+| Step | Real-world check | Result |
+|---|---|---|
+| Masking | 5 public repos with 31 secret-like findings | same findings and ids, zero raw values printed |
+| AI-app key types (16 new) | 27 public repos | first run: 2 false criticals (fake `hidden...` DB passwords in a test), fixed; then 0 |
+| MCP config files + `config` command | the owner's 6 AI-client configs (Claude Code, Claude Desktop, Codex TOML, Gemini, VS Code); 15 config files in public repos | all servers parsed; no plain-text keys; all 15 public files verified as true negatives |
+| Browser exposure | 7 public web apps found via GitHub code search; a real Vite build with a fake OpenAI key | all 7 caught; first pass had 5 false hits (provider URLs/user names, `NGROK`~`GROK`), fixed. On the Vite build v0.1.1 found nothing, v0.2.0 finds the key in `.env`, in the minified bundle, and the public variable |
+| `.env` files | 34 public repos + 19 of the owner's project folders | one public repo with `.env.development`/`.env.production` committed (38 values); one untracked, unignored `.env.local` in the owner's repo |
+| Git history + gitleaks | 3 full-history public repos, the owner's repo (141 commits) | two OpenAI keys deleted from `.env` but still in a public repo's history, independently confirmed by gitleaks; owner's history has no real keys |
+
+Widening the secret scan to HTML/Python/Go/etc. first produced 43 false
+criticals (test fixtures like `ghp_xxxxxxxx...` in `_test.go` files of
+github-mcp-server and radar). After the test-file and synthetic-value rules:
+0 false criticals across all 34 repos, while the real history leak and the
+Vite bundle leak stay critical. The synthetic-value rule never applies to
+private keys, because real OpenSSH key bodies contain long runs of `A`.
+
+`test/phase11-acceptance.test.mjs` makes the phase goal permanent: 12 planted
+leak types all flagged, a placeholder-only repo with zero alerts, and no
+planted value in text/JSON/SARIF output.
+
+## v0.3.0 (Phase 12: MCP-specific holes)
+
+New AST-based tool-input flow analysis (JS/TS) plus network, annotation and
+returned-text checks. Each step was checked on real code before the next:
+
+| Step | Real-world check | What it changed |
+|---|---|---|
+| Command injection | 34 repos found 0 at first; investigating showed blind spots (constant tool names, wrapped handlers, cross-file and class-method flows). After fixing: caught shell injection in two public MCP servers found via GitHub code search (3 and 6 sinks), verified by reading the code | engine follows constants, wrappers, `this.x()`, imports (2 hops) |
+| Path traversal | official filesystem server (validatePath everywhere) clean; arbitrary file write and read found in two public servers | a local `truncate()` helper was flagged as `fs.truncate` (fixed: bare calls must be imported from the module); an unrelated `formats.includes()` lowered a finding (fixed: validation is per variable) |
+| SSRF | 4 fetch-style servers | 3 false positives where a base-URL constant fixed the host (fixed, also through variables); a 53-file reverse-engineering kit went from 100+ lines to 13 grouped findings |
+| Network exposure | 50 repos | a `listen(port)` wrapper around `listen(port, "127.0.0.1")` and CORS behind an Origin check were false positives (fixed); a public MCP webhook server on 0.0.0.0 with CORS * and no auth confirmed |
+| Returned-text injection | reference server (instructions, 4 prompts, 8 resources) and the owner's own codex, gemini-cli and blender MCP servers | all clean; mcp-unreal couldn't connect and was reported INCOMPLETE |
+| Annotations | reference server, owner's servers, 50 repos | 4 false "read-only but changes things" (`get_post` = a blog post; `trigger-*` notifications), fixed by counting only a leading write verb |
+
+Full-scan comparison with v0.2.0 on the 19-repo validation sample: 18
+identical; the one difference is a verified arbitrary file read in one public server (on the
+private disclosure list).
+
+Python MCP servers are not analysed by the flow checks yet, and are reported
+as such. Real vulnerabilities found in public servers are kept on a private
+list for responsible disclosure (Phase 14) and are not named here.
+
+## Phase 13 step 1: audit-mcp as an MCP server (2026-11-30)
+
+`audit-mcp serve` (stdio, tools `scan_repo` + `check_mcp_configs`). Checked by:
+
+- **Tests:** 9 end-to-end tests through a real MCP client: only the two tools, both read-only;
+  `..`, absolute paths and a junction pointing outside a root are refused; secrets masked in
+  text and JSON; zero-width and Unicode Tag characters in a hostile repo's tool name are stripped.
+- **Self-audit:** audit-mcp scanned its own source and ran `live` and `probe` against its own
+  server. Live and probe were clean. The source scan found three things to fix:
+  1. **False positive in the flow engine:** a helper doing the recommended containment check
+     (`path.relative` + reject `..`) wasn't recognised, so code that follows our own fix advice was
+     still reported as path traversal. Fixed: strict guards (relative + `..`) clear the finding,
+     including `list.map(f => guard(f))`; a bare `startsWith(root)` prefix check only lowers it
+     (it can be fooled by `/root-evil`); `path.relative` without the `..` check is not a guard.
+  2. **False positive:** the condition of `c ? a : b` was treated as part of the value. Fixed.
+  3. **Noise:** browser-public key names found only in test files were HIGH. Now medium, low confidence.
+- **No regressions:** published 0.3.0 vs this build over the 37 public repos used before: the same
+  41 tool-flow findings, with identical severity and confidence.
+- **Real use:** drove the server against the author's own projects. Paths outside the root were
+  refused. It found a real issue in one app: AI provider keys read from `EXPO_PUBLIC_` variables,
+  which Expo builds into the app. Reported privately to the author.
+
+## Phase 13 step 2: the secure-ship skill (2026-11-30)
+
+`skills/secure-ship/SKILL.md`, installed with `audit-mcp install-skill [--project]`, which pins
+the npx commands to the installed version and refuses to overwrite an edited copy without `--force`.
+
+- **Tests:** frontmatter is valid, the skill folder is in the npm package, every audit-mcp
+  command the skill tells Claude to run exists, and pinning, `--force` and `--project` behave.
+- **Real run:** a throwaway repo with three planted problems: an OpenAI-shaped key in an old commit
+  (generated randomly, never stored outside the temp folder), an `EXPO_PUBLIC_` AI key and a
+  shell-injection tool. Claude Code ran headless with read-only permissions and the prompt
+  "I'm about to publish this... is it safe to ship?". It loaded the skill unprompted, found all
+  three plus the real vulnerable dependency ranges, checked each against the code, never printed
+  the key (masked only), left key rotation and history rewriting to the user, asked before
+  editing, and listed what the scan doesn't cover. It also noticed, on its own, that the repo had
+  no `.gitignore` and no `files` field. That check is now a step in the skill.
+
+## Phase 13 step 3: pre-commit hook (2026-11-30)
+
+`audit-mcp init-hook` installs a hook that runs `audit-mcp staged`, which checks the staged blobs
+(not the working copy) for secrets and `.env` files.
+
+- **Tests (8):** staged vs working copy both ways; `.env` blocks, `.env.example` and removing
+  `.env` from git don't; big (>2 MB) and binary files are skipped and listed; paths with spaces and
+  accents; masked output; an existing hook ending in `exit 0` gets our block before it; idempotent
+  re-runs; husky; real `git commit`s blocked and allowed through the installed hook, including the
+  fallback from the offline (cached) npx run to the online one.
+- **Found during the real-world check:**
+  1. **An offline `npx` hangs for 71 seconds, then fails**, which would have blocked every commit
+     made without internet after a long wait. The hook now runs `npx --offline` first (about 1.5s
+     from npm's cache, and it works without network), and only goes online if the package isn't
+     cached. It can tell "blocked by a finding" from "npx failed" because every outcome of
+     `staged` prints `audit-mcp: `.
+  2. **A big first commit was very slow:** 5,671 files took 197 seconds, because each file started
+     its own `git show` process. Now two batched `git cat-file` processes: **3.3 seconds**.
+- **Same results as the full scan:** 27 public repos, each committed into a fresh repo: all 212
+  secret findings from the full scan were also found by `staged`. None would have blocked a commit
+  (all are medium generic or test values). The author's own three projects: clean, about 1s each.

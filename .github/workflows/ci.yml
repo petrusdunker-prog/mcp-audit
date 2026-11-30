@@ -10,12 +10,19 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ["20", "22"]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: ${{ matrix.node }}
+      # The pre-commit tests make real commits.
+      - run: git config --global user.email ci@example.com && git config --global user.name ci
       - run: npm ci
       - run: npm test
 
@@ -28,12 +35,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # test-fixtures/ contains credentials and auth gaps on purpose, to
-      # validate the checks themselves (see test/fixtures.test.mjs) — a
-      # plain fail-on would always trip on those. .mcp-audit-baseline.json
-      # is this repo's own accepted state (every current finding is either
-      # an intentional fixture or already reviewed); fail-on here only
-      # fires on something genuinely NEW, which is exactly what we want
-      # dogfooded on our own repo.
+      # validate the checks themselves. .mcp-audit-baseline.json is this
+      # repo's own accepted state (every current finding is an intentional
+      # fixture or already reviewed), so fail-on only fires on something
+      # genuinely NEW.
       - name: Scan this repo with its own action
         uses: ./
         with:

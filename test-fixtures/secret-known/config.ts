@@ -1,5 +1,7 @@
-// Fixture: known-format credential shapes that should ALL still be flagged
-// CRITICAL. None of these are real credentials — low-entropy, obviously
+// Fixture: known-format credential shapes. Since Phase 11 the AWS value and
+// the private key are CRITICAL, while the GitHub token (repeated zeros) is
+// recognised as an obviously synthetic placeholder. Private keys are exempt
+// from that rule because real ones contain runs of A's. None of these are real credentials — low-entropy, obviously
 // synthetic values (repeated digits/letters) shaped to match each pattern
 // structurally, while avoiding a placeholder word (example/fake/dummy/
 // your/... — see secret-known-placeholder/ for that case).

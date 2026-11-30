@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { Finding, Severity } from "../types.js";
 import { worseSeverity } from "../severity.js";
+import { lineOf } from "../lineOf.js";
 
 interface DependencyRef {
   name: string;
@@ -21,6 +22,7 @@ interface OsvVuln {
 
 const OSV_ENDPOINT = "https://api.osv.dev/v1/query";
 const CONCURRENCY = 5;
+const DEFAULT_TIMEOUT_MS = 10_000;
 
 async function readJson(filePath: string): Promise<any | null> {
   try {
@@ -36,6 +38,14 @@ async function readJson(filePath: string): Promise<any | null> {
  * best-effort strip of the semver range operator from package.json (noted
  * as less reliable in the finding).
  */
+async function readText(filePath: string): Promise<string> {
+  try {
+    return await readFile(filePath, "utf-8");
+  } catch {
+    return "";
+  }
+}
+
 async function resolveDependencies(repoPath: string): Promise<DependencyRef[]> {
   const pkg = await readJson(path.join(repoPath, "package.json"));
   if (!pkg) return [];
@@ -78,18 +88,42 @@ async function resolveDependencies(repoPath: string): Promise<DependencyRef[]> {
   return refs;
 }
 
-async function queryOsv(name: string, version: string): Promise<OsvVuln[]> {
+type OsvResult = { ok: true; vulns: OsvVuln[] } | { ok: false; reason: string };
+
+/** Overridable for tests and for mirrors; defaults to the public OSV API. */
+function osvEndpoint(): string {
+  return process.env.MCP_AUDIT_OSV_URL || OSV_ENDPOINT;
+}
+
+function osvTimeoutMs(): number {
+  const n = Number(process.env.MCP_AUDIT_OSV_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_TIMEOUT_MS;
+}
+
+/**
+ * Never collapses a failure into "no vulnerabilities": an outage, a non-2xx,
+ * a timeout, or a malformed body all come back as { ok: false } so the
+ * caller can report the scan as incomplete instead of clean.
+ */
+async function queryOsv(name: string, version: string): Promise<OsvResult> {
   try {
-    const res = await fetch(OSV_ENDPOINT, {
+    const res = await fetch(osvEndpoint(), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ package: { name, ecosystem: "npm" }, version }),
+      signal: AbortSignal.timeout(osvTimeoutMs()),
     });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { vulns?: OsvVuln[] };
-    return data.vulns ?? [];
-  } catch {
-    return [];
+    if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
+    const data = (await res.json()) as unknown;
+    if (!data || typeof data !== "object") return { ok: false, reason: "malformed response" };
+    const vulns = (data as { vulns?: unknown }).vulns;
+    if (vulns === undefined) return { ok: true, vulns: [] };
+    if (!Array.isArray(vulns)) return { ok: false, reason: "malformed response" };
+    return { ok: true, vulns: vulns as OsvVuln[] };
+  } catch (err) {
+    const e = err as { name?: string; message?: string };
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") return { ok: false, reason: "timed out" };
+    return { ok: false, reason: (e?.message ?? String(err)).slice(0, 120) };
   }
 }
 
@@ -146,29 +180,28 @@ export async function checkDependencies(repoPath: string): Promise<Finding[]> {
     ];
   }
 
-  let results: { dep: DependencyRef; vulns: OsvVuln[] }[];
-  try {
-    results = await mapWithConcurrency(deps, CONCURRENCY, async (dep) => ({
-      dep,
-      vulns: await queryOsv(dep.name, dep.version),
-    }));
-  } catch (err) {
-    return [
-      {
-        id: "deps.query-failed",
-        severity: "info",
-        title: "Could not reach OSV.dev",
-        detail: `Dependency vulnerability check skipped: ${String(err).slice(0, 200)}`,
-      },
-    ];
-  }
+  const results = await mapWithConcurrency(deps, CONCURRENCY, async (dep) => ({
+    dep,
+    result: await queryOsv(dep.name, dep.version),
+  }));
 
+  const pkgText = await readText(path.join(repoPath, "package.json"));
+  const depLine = (name: string): number | undefined => {
+    const i = pkgText.indexOf(`"${name}"`);
+    return i >= 0 ? lineOf(pkgText, i) : undefined;
+  };
   const findings: Finding[] = [];
   let vulnerableCount = 0;
   let inferredVersionCount = 0;
+  const failed: { dep: DependencyRef; reason: string }[] = [];
 
-  for (const { dep, vulns } of results) {
+  for (const { dep, result } of results) {
     if (dep.source === "declared") inferredVersionCount++;
+    if (!result.ok) {
+      failed.push({ dep, reason: result.reason });
+      continue;
+    }
+    const vulns = result.vulns;
     if (vulns.length === 0) continue;
     vulnerableCount++;
 
@@ -187,6 +220,22 @@ export async function checkDependencies(repoPath: string): Promise<Finding[]> {
         (dep.source === "declared"
           ? " [version inferred from package.json's range, not a lockfile — verify the actually-installed version]"
           : ""),
+      location: { file: "package.json", line: depLine(dep.name) },
+    });
+  }
+
+  const checkedCount = deps.length - failed.length;
+
+  if (failed.length > 0) {
+    // Medium, not info: an unchecked dependency must never read as a clean
+    // one, and a CI job using --fail-on medium should fail closed on it.
+    const reasons = [...new Set(failed.map((f) => f.reason))].slice(0, 3).join("; ");
+    const names = failed.slice(0, 5).map((f) => f.dep.name).join(", ");
+    findings.push({
+      id: "deps.incomplete",
+      severity: "medium",
+      title: `Dependency check INCOMPLETE: ${failed.length} of ${deps.length} could not be checked`,
+      detail: `OSV.dev could not be queried for ${names}${failed.length > 5 ? ", ..." : ""} (${reasons}). These are NOT confirmed safe. Re-run when the network/OSV is reachable.`,
       location: { file: "package.json" },
     });
   }
@@ -194,7 +243,7 @@ export async function checkDependencies(repoPath: string): Promise<Finding[]> {
   findings.push({
     id: "deps.summary",
     severity: "info",
-    title: `Checked ${deps.length} npm dependenc${deps.length === 1 ? "y" : "ies"} against OSV.dev`,
+    title: `Checked ${checkedCount} of ${deps.length} npm dependenc${deps.length === 1 ? "y" : "ies"} against OSV.dev`,
     detail: `${vulnerableCount} had known vulnerabilities.${
       inferredVersionCount > 0
         ? ` ${inferredVersionCount} version(s) were inferred from package.json (no lockfile match) — less reliable.`

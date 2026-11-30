@@ -135,6 +135,7 @@ export function generateMalformedArgSets(schema: JsonSchema | undefined): Malfor
 export type ProbeOutcome =
   | { kind: "rejected"; detail: string }
   | { kind: "accepted"; detail: string }
+  | { kind: "slow"; detail: string }
   | { kind: "crashed"; detail: string };
 
 /**
@@ -142,8 +143,9 @@ export type ProbeOutcome =
  * that throws a protocol-level error or returns isError:true handled the
  * bad input correctly — nothing to report. One that "succeeds" anyway is a
  * weaker, MEDIUM signal (impact varies — some tools are legitimately
- * lenient). One that never returns cleanly (times out, connection drops)
- * is a stronger, HIGH signal: an uncaught crash triggered by malformed
+ * lenient). One that times out is MEDIUM ("slow"): it may be a hang caused
+ * by the input, or just a slow tool. One that drops the connection is a
+ * stronger, HIGH signal: an uncaught crash triggered by malformed
  * input is a real fragility/DoS indicator, not just a lenient validator.
  */
 export function findingForOutcome(toolName: string, argSet: MalformedArgSet, outcome: ProbeOutcome): Finding | null {
@@ -158,10 +160,19 @@ export function findingForOutcome(toolName: string, argSet: MalformedArgSet, out
     };
   }
 
+  if (outcome.kind === "slow") {
+    return {
+      id: `probe.slow.${toolName}.${argSet.label.replace(/\s+/g, "-")}`,
+      severity: "medium",
+      title: `Tool "${toolName}" did not answer in time for malformed input (${argSet.label})`,
+      detail: `Called with deliberately invalid input (${argSet.label}) and got no answer before the timeout. A tool should reject bad input quickly. This may be a hang triggered by the input, or the tool may simply be slow, so check it by hand. ${outcome.detail}`,
+    };
+  }
+
   return {
     id: `probe.crash.${toolName}.${argSet.label.replace(/\s+/g, "-")}`,
     severity: "high",
     title: `Tool "${toolName}" did not return cleanly for malformed input (${argSet.label})`,
-    detail: `Called with deliberately invalid input (${argSet.label}) and the call did not complete normally (timed out or the connection dropped) rather than returning a clean error. That's a stronger signal than mere leniency — an uncaught crash triggered by bad input is a real fragility/DoS indicator. ${outcome.detail}`,
+    detail: `Called with deliberately invalid input (${argSet.label}) and the server dropped the connection instead of returning a clean error. That's a stronger signal than mere leniency — an uncaught crash triggered by bad input is a real fragility/DoS indicator. ${outcome.detail}`,
   };
 }

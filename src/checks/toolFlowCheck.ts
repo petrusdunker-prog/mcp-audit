@@ -1,0 +1,398 @@
+import { readFile } from "node:fs/promises";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import path from "node:path";
+import type { Finding, Severity } from "../types.js";
+import { walkRepo } from "../fileWalk.js";
+import { toRelPosix } from "../relPath.js";
+import { TEST_PATH } from "../secretPatterns.js";
+import { checkToolAnnotations, type AnnotatedTool } from "./annotationCheck.js";
+import { findToolMeta, parseSource, findSinks, buildFileCtx, calleeName, memberPath, isInterpolated, type Node, type SinkMatcher, type SinkHit, type TaintScope, type FileCtx } from "../analysis/toolFlow.js";
+
+const SOURCE_EXT = new Set([".ts", ".js", ".mjs", ".cjs", ".tsx", ".jsx", ".mts", ".cts"]);
+const DEV_ONLY = /(^|\/)(dev|scripts|mocks?|__mocks__|examples?)\/|\.examples?\.[cm]?[jt]sx?$/i;
+const HAS_TOOLS = /registerTool\s*\(|\.tool\s*\(|CallToolRequestSchema/;
+
+// ------------------------------------------------------------- imports
+/** Local names bound to a module's exports in this file: named imports
+ *  (`import { exec as run }`), destructured requires, and promisify()
+ *  aliases (`const execAsync = promisify(exec)`). A bare call only counts
+ *  as a sink if its name is one of these, so a local helper that happens to
+ *  be called truncate() or exec() isn't mistaken for the real thing. */
+const importCache = new Map<string, Map<string, string>>();
+/** local name -> original export name */
+function importedNames(code: string, mod: RegExp, key: string): Map<string, string> {
+  const ck = key + ":" + code.length + ":" + code.slice(0, 64);
+  const hit = importCache.get(ck);
+  if (hit) return hit;
+  const names = new Map<string, string>();
+  const modSrc = mod.source;
+  for (const m of code.matchAll(new RegExp(String.raw`import\s*(?:type\s+)?\{([^}]*)\}\s*from\s*['"](?:${modSrc})['"]`, "g"))) {
+    for (const part of m[1].split(",")) {
+      const [orig, alias] = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/);
+      if (orig) names.set((alias ?? orig).trim(), orig.trim());
+    }
+  }
+  for (const m of code.matchAll(new RegExp(String.raw`(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(\s*['"](?:${modSrc})['"]\s*\)`, "g"))) {
+    for (const part of m[1].split(",")) {
+      const [orig, alias] = part.trim().split(/\s*:\s*/);
+      if (orig) names.set((alias ?? orig).trim(), orig.trim());
+    }
+  }
+  for (const m of code.matchAll(/(?:const|let|var)\s+(\w+)\s*=\s*(?:util\.)?promisify\(\s*(?:[\w.]+\.)?(\w+)\s*\)/g)) {
+    const orig = names.get(m[2]) ?? m[2];
+    if (names.has(m[2]) || /^(exec|execFile|spawn)$/.test(m[2])) names.set(m[1], orig);
+  }
+  importCache.set(ck, names);
+  return names;
+}
+const CP_MODULE = /(?:node:)?child_process/;
+const FS_MODULE = /(?:node:)?fs(?:\/promises)?|fs-extra/;
+
+// ---------------------------------------------------------------- command
+const EXEC_IDENT = /^(exec|execSync|execAsync|execPromise|execP|pexec|execPromisified)$/;
+const CHILD_PROCESS_OBJ = /(^|\.)(child_?process|cp|childProcess)$/i;
+const SPAWN_NAMES = new Set(["spawn", "spawnSync", "execFile", "execFileSync", "fork"]);
+const VM_NAMES = new Set(["runInNewContext", "runInThisContext", "runInContext", "compileFunction"]);
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"]);
+
+function hasShellTrue(args: Node[]): boolean {
+  return args.some(
+    (a) =>
+      a?.type === "ObjectExpression" &&
+      (a.properties ?? []).some((p: Node) => p.key?.name === "shell" && !(p.value?.type === "BooleanLiteral" && p.value.value === false))
+  );
+}
+
+const commandMatcher: SinkMatcher = (call: Node, scope: TaintScope, code: string) => {
+  const importsChildProcess = /child_process/.test(code);
+  {
+    const args: Node[] = call.arguments ?? [];
+    if (call.type === "NewExpression") {
+      if (call.callee?.type === "Identifier" && call.callee.name === "Function" && args.some((a) => scope.isTainted(a))) {
+        return { sink: "new Function(...)", direct: true };
+      }
+      if (memberPath(call.callee)?.endsWith("Script") && /\bvm\b/.test(code) && scope.isTainted(args[0])) return { sink: "new vm.Script(...)", direct: true };
+      return undefined;
+    }
+    const name = calleeName(call);
+    if (!name) return undefined;
+
+    if (name === "eval" && call.callee.type === "Identifier" && scope.isTainted(args[0])) return { sink: "eval(...)", direct: true };
+    if (VM_NAMES.has(name) && /\bvm\b/.test(code) && scope.isTainted(args[0])) return { sink: `vm.${name}(...)`, direct: true };
+
+    if (!importsChildProcess && !/execa|shelljs/.test(code)) return undefined;
+
+    const isMember = call.callee.type === "MemberExpression";
+    const objPath = isMember ? memberPath(call.callee.object) : undefined;
+    // For a bare call, the name it was imported under (spawn as sp -> spawn;
+    // promisify(exec) aliases map back to exec).
+    const cpOrig = isMember ? name : importedNames(code, CP_MODULE, "cp").get(name);
+    const fromChildProcess = isMember ? objPath !== undefined && CHILD_PROCESS_OBJ.test(objPath) : cpOrig !== undefined;
+    const base = cpOrig ?? name;
+
+    const execLike = EXEC_IDENT.test(base) || base === "exec" || base === "execSync";
+    if (execLike && fromChildProcess && importsChildProcess && scope.isTainted(args[0])) {
+      return { sink: `${name}(...)`, direct: isInterpolated(args[0], scope) };
+    }
+    if (SPAWN_NAMES.has(base) && fromChildProcess && importsChildProcess) {
+      if (hasShellTrue(args) && args.some((a) => scope.isTainted(a))) return { sink: `${name}(..., { shell: true })`, direct: isInterpolated(args[0], scope) };
+      // spawn("sh", ["-c", input]) is a shell even without shell: true.
+      const prog = args[0]?.type === "StringLiteral" ? String(args[0].value).toLowerCase() : "";
+      if (SHELLS.has(prog.replace(/^.*[\\/]/, "")) && args[1]?.type === "ArrayExpression" && (args[1].elements ?? []).some((e: Node) => scope.isTainted(e))) {
+        return { sink: `${name}("${args[0].value}", [...])`, direct: (args[1].elements ?? []).some((e: Node) => isInterpolated(e, scope)) };
+      }
+      if (scope.isTainted(args[0])) return { sink: `${name}(<program from tool input>)`, direct: false };
+    }
+    if ((name === "execaCommand" || name === "execaCommandSync") && scope.isTainted(args[0])) return { sink: `${name}(...)`, direct: isInterpolated(args[0], scope) };
+    if ((name === "execa" || name === "execaSync") && scope.isTainted(args[0])) return { sink: `${name}(<program from tool input>)`, direct: false };
+    if (name === "exec" && objPath === "shell" && /shelljs/.test(code) && scope.isTainted(args[0])) return { sink: "shell.exec(...)", direct: isInterpolated(args[0], scope) };
+    return undefined;
+  }
+};
+
+// ---------------------------------------------------------- filesystem
+const FS_READ = new Set([
+  "readFile", "readFileSync", "createReadStream", "readdir", "readdirSync", "opendir", "readJson", "readJSON", "readJsonSync",
+  "readlink", "readlinkSync", "open", "openSync", "watch", "watchFile", "readJSONSync", "cp", "cpSync",
+]);
+const FS_WRITE = new Set([
+  "writeFile", "writeFileSync", "appendFile", "appendFileSync", "createWriteStream", "unlink", "unlinkSync", "rm", "rmSync",
+  "rmdir", "rmdirSync", "rename", "renameSync", "copyFile", "copyFileSync", "truncate", "truncateSync",
+  "chmod", "chmodSync", "symlink", "symlinkSync", "outputFile", "outputJson", "writeJson", "writeJSON", "remove", "removeSync",
+  "move", "moveSync", "copy", "copySync", "emptyDir", "ensureFile",
+]);
+// Creating folders: a real but much smaller risk than writing or deleting files.
+const FS_MKDIR = new Set(["mkdir", "mkdirSync", "ensureDir", "ensureDirSync", "mkdirp", "mkdirs"]);
+const FS_OBJ = /(^|\.)(fs|fsp|fsPromises|promises|fse|fsExtra|fsx|fileSystem)$/;
+const FS_IMPORT = /from\s+['"](node:)?fs(\/promises)?['"]|require\(\s*['"](node:)?fs(\/promises)?['"]\s*\)|['"]fs-extra['"]/;
+
+const fsMatcher: SinkMatcher = (call: Node, scope: TaintScope, code: string) => {
+  if (call.type !== "CallExpression") return undefined;
+  const local = calleeName(call);
+  if (!local || !FS_IMPORT.test(code)) return undefined;
+  const isMember = call.callee.type === "MemberExpression" || call.callee.type === "OptionalMemberExpression";
+  // For a bare call, use the name it was imported under (readFile as rf).
+  const name = isMember ? local : importedNames(code, FS_MODULE, "fs").get(local);
+  if (!name || (!FS_READ.has(name) && !FS_WRITE.has(name) && !FS_MKDIR.has(name))) return undefined;
+  if (isMember && !FS_OBJ.test(memberPath(call.callee.object) ?? "")) return undefined;
+  const args: Node[] = call.arguments ?? [];
+  const pathArgs = ["rename", "renameSync", "copyFile", "copyFileSync", "symlink", "symlinkSync", "move", "moveSync", "copy", "copySync", "cp", "cpSync"].includes(name) ? args.slice(0, 2) : args.slice(0, 1);
+  if (!pathArgs.some((a) => scope.isTainted(a))) return undefined;
+  const direct = pathArgs.some((a) => a?.type === "Identifier" || isInterpolated(a, scope));
+  return { sink: `${FS_WRITE.has(name) ? "write" : FS_MKDIR.has(name) ? "mkdir" : "read"}:${name}(...)`, direct };
+};
+
+// ----------------------------------------------------------------- ssrf
+const HTTP_OBJ = /(^|\.)(axios|got|ky|https?|undici|superagent|needle)$/;
+const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "request", "options", "fetch", "stream"]);
+const HTTP_BARE = new Set(["fetch", "axios", "got", "ky", "request", "nodeFetch", "undiciFetch"]);
+
+/** Is the scheme+host of this URL fixed by the code? Then tool input only
+ *  changes the path or query, which isn't SSRF. True for a literal
+ *  "https://host/..." prefix, and for a URL that starts with a value that
+ *  isn't tool input (`${BASE_URL}${endpoint}`, BASE + path). Looks through
+ *  a variable to the expression it was built from. */
+function hostIsFixed(expr: Node | undefined, scope: TaintScope, depth = 0): boolean {
+  if (!expr || depth > 3) return false;
+  const fixedPrefix = (s: string) => /^https?:\/\/[^/${}\s]+(\/|$)/i.test(s) && /^https?:\/\/[^/${}\s]+\//i.test(s + "/");
+  if (expr.type === "Identifier" && scope.defs.has(expr.name)) return hostIsFixed(scope.defs.get(expr.name), scope, depth + 1);
+  if (expr.type === "TemplateLiteral") {
+    const head = expr.quasis?.[0]?.value?.cooked ?? "";
+    if (/^https?:\/\/[^/${}\s]+\//i.test(head)) return true;
+    // `${BASE}/x/${input}`: starts with a value from code, not input.
+    if (head === "" && expr.expressions?.length > 0 && !scope.isTainted(expr.expressions[0])) return true;
+    return false;
+  }
+  if (expr.type === "BinaryExpression" && expr.operator === "+") {
+    let left = expr;
+    while (left.type === "BinaryExpression" && left.operator === "+") left = left.left;
+    if (left.type === "StringLiteral") return /^https?:\/\/[^/${}\s]+\//i.test(left.value);
+    return !scope.isTainted(left);
+  }
+  // new URL(path, BASE): BASE fixes the host only if path can't be absolute;
+  // treat as fixed when the base isn't input (a full URL in path is rare).
+  if (expr.type === "NewExpression" && expr.callee?.name === "URL" && expr.arguments?.length === 2) return !scope.isTainted(expr.arguments[1]);
+  void fixedPrefix;
+  return false;
+}
+
+const ssrfMatcher: SinkMatcher = (call: Node, scope: TaintScope, code: string) => {
+  if (call.type !== "CallExpression") return undefined;
+  const name = calleeName(call);
+  if (!name) return undefined;
+  const isMember = call.callee.type === "MemberExpression" || call.callee.type === "OptionalMemberExpression";
+  if (isMember) {
+    if (!HTTP_METHODS.has(name) || !HTTP_OBJ.test(memberPath(call.callee.object) ?? "")) return undefined;
+  } else {
+    if (!HTTP_BARE.has(name)) return undefined;
+    // request() is only undici's when imported from it.
+    if (name === "request" && !/['"]undici['"]/.test(code)) return undefined;
+  }
+  const args: Node[] = call.arguments ?? [];
+  let urlArg = args[0];
+  if (urlArg?.type === "ObjectExpression") {
+    urlArg = (urlArg.properties ?? []).find((p: Node) => p.key?.name === "url" || p.key?.name === "baseURL" || p.key?.name === "hostname" || p.key?.name === "host")?.value;
+  }
+  if (!urlArg || !scope.isTainted(urlArg) || hostIsFixed(urlArg, scope)) return undefined;
+  return { sink: `${isMember ? memberPath(call.callee) : name}(...)`, direct: urlArg.type === "Identifier" || urlArg.type === "MemberExpression" || isInterpolated(urlArg, scope) };
+};
+
+// ------------------------------------------------------------ reporting
+interface Kind {
+  id: string;
+  matcher: SinkMatcher;
+  title: (h: SinkHit) => string;
+  why: string;
+  fix: string;
+  /** Severity for an unvalidated direct / indirect hit. */
+  severe: (h: SinkHit) => Severity;
+}
+
+const KINDS: Kind[] = [
+  {
+    id: "command-injection",
+    matcher: commandMatcher,
+    title: (h) =>
+      /program from tool input/.test(h.sink)
+        ? `Tool "${h.tool}" lets its input choose which program runs (${h.sink.replace(/\(.*$/, "")})`
+        : `Tool "${h.tool}" runs code or shell commands built from its input (${h.sink})`,
+    why: "Tool input is written by the AI, and the AI can be steered by anything it reads (a web page, an issue, a file). Input that reaches a shell or eval lets that text run commands on the machine hosting this server.",
+    fix: "Avoid the shell: use execFile/spawn with a fixed program and an array of arguments, check input against a strict allowlist, and never pass it to eval/new Function.",
+    severe: (h) => (/program from tool input/.test(h.sink) ? "high" : h.path === "direct" ? "critical" : "high"),
+  },
+  {
+    id: "path-traversal",
+    matcher: fsMatcher,
+    title: (h) =>
+      h.sink.startsWith("write:")
+        ? `Tool "${h.tool}" writes or deletes files at a path from its input (${h.sink.slice(6)})`
+        : h.sink.startsWith("mkdir:")
+          ? `Tool "${h.tool}" creates folders at a path from its input (${h.sink.slice(6)})`
+          : `Tool "${h.tool}" reads files at a path from its input (${h.sink.slice(5)})`,
+    why: "No check keeps the path inside an allowed folder, so input like ../../.ssh/id_rsa or an absolute path reaches any file this server can open. Tool input is written by the AI, which can be steered by text it reads.",
+    fix: "Resolve the path (path.resolve + fs.realpath to follow symlinks), then reject it unless it is inside an allowed root (path.relative(root, p) must not start with '..' and must not be absolute).",
+    severe: (h) => (h.sink.startsWith("write:") ? "critical" : h.sink.startsWith("mkdir:") ? "medium" : "high"),
+  },
+  {
+    id: "ssrf",
+    matcher: ssrfMatcher,
+    title: (h) => `Tool "${h.tool}" fetches a URL whose host comes from its input (${h.sink})`,
+    why: "Input can point the request at http://169.254.169.254/ (cloud servers hand out credentials there), http://localhost:... or other internal services that trust requests from this machine, and the response may flow back to the AI.",
+    fix: "Parse with new URL(), allow only https and an explicit list of hostnames, and after DNS lookup reject private, loopback and link-local addresses (or use a filtering agent such as request-filtering-agent). Don't follow redirects to other hosts.",
+    severe: () => "high",
+  },
+];
+
+function lower(s: Severity): Severity {
+  return s === "critical" ? "medium" : s === "high" ? "medium" : "low";
+}
+
+export function findingsForHits(kind: Kind, rel: string, hits: SinkHit[]): Finding[] {
+  const seen = new Set<string>();
+  const out: Finding[] = [];
+  for (const h of hits) {
+    const hash = createHash("sha1").update(`${h.tool}:${h.text}`).digest("hex").slice(0, 10);
+    const where = h.file ?? rel;
+    const id = `toolflow.${kind.id}.${where}.${h.tool}.${hash}`;
+    const lineKey = `${kind.id}|${h.tool}|${where}|${h.line}`;
+    if (seen.has(id) || seen.has(lineKey)) continue;
+    seen.add(id);
+    seen.add(lineKey);
+    const severity = h.validated ? lower(kind.severe(h)) : kind.severe(h);
+    const confidence = h.validated ? "low" : h.path === "direct" ? "high" : "medium";
+    out.push({
+      id,
+      severity,
+      confidence,
+      title: kind.title(h),
+      detail: `${kind.why} ${h.path === "direct" ? "The input is written straight into the call" : `The input reaches it ${h.via ? `through the helper ${h.via}()` : "through a variable"}`}. ${
+        h.validated ? "Some check on the input was found first, so severity is lowered: make sure it really is a strict allowlist. " : ""
+      }Fix: ${kind.fix}`,
+      location: { file: where, line: h.line },
+    });
+  }
+  return out;
+}
+
+/**
+ * Follows MCP tool input (JS/TS) to dangerous calls. Python servers are not
+ * analysed yet; that's reported so it never reads as a clean result.
+ */
+export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
+  const walk = await walkRepo(repoPath, (n) => SOURCE_EXT.has(path.extname(n)) || n.endsWith(".py"));
+  const findings: Finding[] = [];
+  let analysed = 0;
+  let toolFiles = 0;
+  let pythonToolFiles = 0;
+
+  // Parse lazily and cache, so imported helper files are read once.
+  const annotated: AnnotatedTool[] = [];
+  const cache = new Map<string, FileCtx | null>();
+  const ctxFor = (abs: string): FileCtx | undefined => {
+    if (cache.has(abs)) return cache.get(abs) ?? undefined;
+    let ctx: FileCtx | undefined;
+    try {
+      const code = readFileSync(abs, "utf-8");
+      const ast = parseSource(code, abs);
+      if (ast) ctx = buildFileCtx(toRelPosix(repoPath, abs), code, ast);
+    } catch {
+      /* unreadable */
+    }
+    cache.set(abs, ctx ?? null);
+    return ctx;
+  };
+  const load = (fromRel: string, spec: string): FileCtx | undefined => {
+    const base = path.resolve(repoPath, path.dirname(fromRel), spec);
+    const stem = base.replace(/\.(m|c)?js$/, "");
+    for (const c of [base, ...[...SOURCE_EXT].map((e) => stem + e), ...[...SOURCE_EXT].map((e) => path.join(base, "index" + e))]) {
+      if (existsSync(c) && statSync(c).isFile()) return ctxFor(c);
+    }
+    return undefined;
+  };
+
+  for (const file of walk.files) {
+    const rel = toRelPosix(repoPath, file);
+    if (TEST_PATH.test(rel) || DEV_ONLY.test(rel)) continue;
+    let code: string;
+    try {
+      code = await readFile(file, "utf-8");
+    } catch {
+      continue;
+    }
+    if (file.endsWith(".py")) {
+      if (/@\w+\.tool\b|FastMCP\(|@server\.call_tool/.test(code)) pythonToolFiles++;
+      continue;
+    }
+    if (!HAS_TOOLS.test(code)) continue;
+    toolFiles++;
+    const ctx = ctxFor(path.resolve(file));
+    if (!ctx) continue;
+    analysed++;
+    for (const kind of KINDS) findings.push(...findingsForHits(kind, rel, findSinks(ctx, kind.matcher, load)));
+    for (const m of findToolMeta(ctx.ast)) annotated.push({ name: m.name, description: m.description, annotations: m.annotations, location: { file: rel, line: m.line } });
+  }
+
+  // A toolkit whose tools all open files by design (a reverse-engineering
+  // kit, a file manager) can produce dozens of near-identical findings.
+  // Above GROUP_AT per kind+severity, show one finding listing the tools.
+  const GROUP_AT = 5;
+  const groups = new Map<string, Finding[]>();
+  for (const f of findings) {
+    const kindId = f.id.split(".")[1];
+    const k = `${kindId}|${f.severity}|${f.confidence ?? ""}|${f.title.replace(/^Tool "[^"]+" /, "").replace(/\(.*\)$/, "")}`;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k)!.push(f);
+  }
+  const grouped: Finding[] = [];
+  for (const [k, list] of groups) {
+    if (list.length <= GROUP_AT) {
+      grouped.push(...list);
+      continue;
+    }
+    const [kindId, severity, confidence] = k.split("|");
+    const tools = [...new Set(list.map((f) => f.title.match(/^Tool "([^"]+)"/)?.[1] ?? "?"))];
+    // Drop the trailing "(readFile(...))" sink note (it has nested brackets).
+    const what = list[0].title.replace(/^Tool "[^"]+" /, "").replace(/\s*\((?:[^()]|\([^()]*\))*\)$/, "");
+    grouped.push({
+      id: `toolflow.${kindId}.group.${severity}.${confidence}.${createHash("sha1").update(list.map((f) => f.id).sort().join("|")).digest("hex").slice(0, 10)}`,
+      severity: severity as Severity,
+      confidence: (confidence || undefined) as Finding["confidence"],
+      title:
+        tools.length === 1
+          ? `Tool "${tools[0]}" ${what} (${list.length} places)`
+          : `${tools.length} tools ${what
+              .replace(/^writes or deletes/, "write or delete")
+              .replace(/^lets its/, "let their")
+              .replace(/^(\w+)s\b/, "$1")
+              .replace(/\bits input\b/, "their input")} (${list.length} places)`,
+      detail: `Tools: ${tools.slice(0, 12).join(", ")}${tools.length > 12 ? ", ..." : ""}. First places: ${list
+        .slice(0, 6)
+        .map((f) => `${f.location?.file}:${f.location?.line}`)
+        .join(", ")}. ${list[0].detail.replace(/ The input (is written|reaches)[^.]*\./, "")}`,
+      location: list[0].location,
+    });
+  }
+  findings.length = 0;
+  findings.push(...grouped);
+
+  findings.push(...checkToolAnnotations(annotated));
+
+  if (pythonToolFiles > 0) {
+    findings.push({
+      id: "toolflow.python-not-analysed",
+      severity: "low",
+      title: `${pythonToolFiles} Python MCP tool file(s) were NOT analysed for injection`,
+      detail: "Tool-input flow analysis covers JavaScript/TypeScript only so far. Python tool handlers were not checked for command injection, path traversal or SSRF, so this is not a clean result for them.",
+    });
+  }
+  findings.push({
+    id: "toolflow.summary",
+    severity: "info",
+    title: `Followed tool input in ${analysed} of ${toolFiles} JS/TS file(s) that define MCP tools`,
+    detail: `${findings.filter((f) => f.id.startsWith("toolflow.") && f.severity !== "info" && f.id !== "toolflow.python-not-analysed").length} risky flow(s) found.`,
+  });
+  return findings;
+}
+
+export { KINDS as TOOL_FLOW_KINDS };

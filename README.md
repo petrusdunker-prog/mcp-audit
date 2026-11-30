@@ -1,36 +1,129 @@
 # mcp-audit
 
+[![npm](https://img.shields.io/npm/v/@petrusdunker/audit-mcp)](https://www.npmjs.com/package/@petrusdunker/audit-mcp)
+[![CI](https://github.com/petrusdunker-prog/mcp-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/petrusdunker-prog/mcp-audit/actions/workflows/ci.yml)
+[![audited with audit-mcp](https://img.shields.io/badge/audited%20with-audit--mcp-2b7a4b)](https://github.com/petrusdunker-prog/mcp-audit)
+
 A security auditor for MCP (Model Context Protocol) servers. Checks for missing
 authentication, vulnerable dependencies, leaked secrets, and overly broad tool
 permissions — the kind of issues that show up repeatedly across public MCP
 servers today.
 
-## Status: Phase 9 (dynamic input-validation + rate-limit probing)
+## Status: v0.4.0 (Phase 13: inside the coding workflow)
+
+Also runs as an MCP server (`serve`), a Claude skill (`install-skill`) and a
+pre-commit hook (`init-hook`). See the sections below.
 
 Three scan modes:
 
 - **Mode A — source scan** (`mcp-audit scan <path>`): static analysis of a
   cloned MCP server's code and config.
-  - Auth check. Detects whether the server uses a network transport
-    (HTTP/SSE) at all; if so, looks for credential-based auth (Authorization
-    header, API key, OAuth, JWT) or, failing that, a loopback-bind/Origin-
-    validation restriction (the pattern the official MCP reference servers
-    use). stdio-only servers are marked not-applicable.
+  - Auth check, per HTTP endpoint. Finds each file that actually creates a
+    network transport or web server (not just mentions one). For each, it
+    looks for code that checks credentials on *incoming* requests
+    (Authorization/API-key header reads, OAuth, JWT verification, known
+    auth middleware) in that file or files within two imports of it, or
+    failing that a loopback bind / Origin check in the endpoint file itself.
+    Comments, test files and dev-only servers (`dev/`, `scripts/`, mocks)
+    are ignored. A key the server uses to call *another* API doesn't count
+    as protecting the server (it's reported as "unclear"). stdio-only
+    servers are marked not-applicable.
+  - Network exposure, per HTTP endpoint without auth: listening on every
+    interface (`listen(port)` with no host, or `0.0.0.0`: HIGH), a local
+    MCP endpoint with no Host/Origin check (DNS rebinding: MEDIUM), and CORS
+    allowing any origin (MEDIUM, cancelled by an Origin check). A
+    `listen(port)` wrapper around an explicit loopback listen is recognised.
   - npm dependency vulnerability check. Resolves each dependency's exact
     version from `package-lock.json` when present (otherwise falls back to
     the semver range in `package.json`, flagged as less reliable), then
     queries [OSV.dev](https://osv.dev) for known CVEs. Other ecosystems
     (pip, etc.) aren't covered yet.
-  - Secret leakage check. A small set of specific, low-false-positive known
-    credential formats (AWS/GitHub/Slack/Stripe/Google keys, private key
-    blocks) at CRITICAL, plus a noisier generic "credential-sounding name
-    assigned a literal string" heuristic at MEDIUM, filtered against obvious
-    placeholders.
+  - Secret leakage check. 23 specific, low-false-positive known credential
+    formats at CRITICAL: AWS, GitHub, Slack, Stripe (live + restricted),
+    Google API keys and OAuth secrets, private key blocks, and the keys
+    AI-built apps leak most (OpenAI, Anthropic, Supabase `service_role` and
+    secret keys, Hugging Face, Groq, xAI, Replicate, npm, SendGrid, Slack
+    and Discord webhooks, database URLs with a real password). Supabase's
+    public anon key, localhost/dev-default database URLs and templated
+    passwords are not flagged. Plus a noisier generic "credential-sounding
+    name assigned a literal string" heuristic at MEDIUM, filtered against
+    obvious placeholders.
+  - Browser exposure check. Flags variables with a browser-public prefix
+    (`VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`, `EXPO_PUBLIC_`, `PUBLIC_`, ...)
+    whose name says they're secret (`SECRET`, `SERVICE_ROLE`, `PASSWORD`,
+    ...) or that hold a key for a provider whose keys must stay on a server
+    (OpenAI, Anthropic, Groq, ...), in `.env` files and in code that reads
+    them. Publishable keys (Supabase anon, Stripe publishable, Firebase,
+    Mapbox) are left alone. It also scans build output (`dist/`, `build/`,
+    `.next/static`, `out/`, including `apps/*/` in monorepos), which the
+    normal scan skips, for keys baked into the bundle, and reports shipped
+    source maps.
+  - `.env` file check. Asks git which `.env` files are tracked (committed
+    with values: HIGH) or not ignored (one `git add .` away: MEDIUM).
+    Templates (`.env.example`, `.env.sample`, ...) and files with only
+    empty values are fine. Without git, it falls back to `.gitignore`.
+  - Git history (`scan --history`). Reads git history with the same
+    patterns and reports keys that were **deleted from the files but are
+    still in old commits** (every clone still has them). Keys still in the
+    current files, including renamed ones, are left to the normal check.
+    Bounded by commit/byte limits that report INCOMPLETE when hit.
+  - gitleaks (`scan --gitleaks`). If gitleaks is installed, runs it over
+    files and history with `--redact` and merges its 150+ formats into the
+    report. Missing gitleaks is reported as INCOMPLETE, never as clean.
+  - Covered file types include JS/TS, JSON/YAML/TOML/INI/.env, HTML (inline
+    scripts in single-file apps), Vue/Svelte/Astro, Python, Go, Ruby, PHP,
+    Java/Kotlin, C#, Rust, shell/PowerShell, Terraform and XML/properties.
+  - Noise control, tuned on real repos: key-shaped values in test files
+    (`*.test.ts`, `_test.go`, `test_*.py`, `testdata/`, ...) are MEDIUM
+    ("likely a fake, verify"), obviously synthetic values (`ghp_xxxxxxxx`,
+    `AKIAABCDEFGH...`) are ignored (never for private keys, whose real
+    bodies contain runs of `A`), and a Google key inside a Firebase web
+    config is LOW, because Firebase web keys are public by design.
+  - Tool input flow (JS/TS). Parses the code (Babel) and follows each MCP
+    tool's input, from `registerTool`, `server.tool` or a `CallToolRequestSchema`
+    dispatcher (constant names and wrapped handlers included), through
+    variables, same-file helpers, class methods (`this.x()`, `this.#x()`)
+    and imported functions (two hops), to dangerous calls. Each finding has
+    a confidence level, and a check on the input found first lowers its
+    severity but never hides it. Python tool files are reported as not yet
+    analysed.
+    - Command injection: input reaching `exec`/`execSync`, `spawn` with
+      `shell: true` or `spawn("sh", ["-c", ...])`, `execaCommand`, `eval`,
+      `new Function` or `vm`, or choosing which program runs.
+    - Path traversal: input reaching `fs`/`fs/promises`/`fs-extra` paths
+      with no folder limit (reads HIGH, writes/deletes CRITICAL, creating
+      folders MEDIUM). `validatePath()`-style helpers, `path.basename`, and a
+      `startsWith`/`path.relative` check on the same variable are recognised.
+    - A sink only counts when the call really comes from the module (a local
+      `truncate()` or `exec()` helper is not `fs.truncate`/`child_process.exec`),
+      including aliased imports and `promisify(exec)`. A check only lowers a
+      finding if it's on the variable that reaches the call.
+    - SSRF: input choosing the host of `fetch`/`axios`/`got`/`http(s).get`/
+      `undici`/`ky` requests (HIGH). A host fixed by the code (a literal
+      `https://host/` prefix, or a base URL constant, also through a
+      variable) is fine; a hostname allowlist on the parsed URL lowers it.
+    - Misleading tool annotations (scan and live): a tool labelled
+      `readOnlyHint: true` whose name starts with a write verb or contains
+      a destructive one (HIGH: clients may auto-approve read-only tools), a
+      deleting tool with `destructiveHint: false` (MEDIUM), or with no
+      destructive label (LOW, grouped when many).
+    - Above 5 near-identical findings (a toolkit whose tools all open files
+      by design), they're grouped into one finding listing the tools.
+  - **Found secrets are never repeated in output.** Reports show a masked
+    preview (first 4 characters and the length), and every finding from
+    every mode passes a final redaction step before it's printed, saved as
+    a baseline or turned into SARIF.
 - **Mode B — live introspection** (`mcp-audit live <command> [args...]` or
   `mcp-audit live --url <url>`): connects to a running MCP server and lists
   its declared tools.
   - With `--url`, the connection attempt itself *is* the auth check — if it
     succeeds with zero credentials offered, that's flagged.
+  - Prompt injection in what the server returns, not just tool metadata:
+    the server's `instructions` (many clients put them in the system
+    prompt), prompt templates (metadata, and the content of prompts that
+    need no arguments), resource metadata, and resource contents with
+    `--read-resources`. Only read-only protocol methods are used. `probe`
+    also scans every tool result it receives.
   - Permission-scope-mismatch check: flags a tool whose name reads as a
     narrow getter (`get_`/`read_`/`list_`/...) but whose description admits
     a mutating action (delete/write/modify/create/exec/...). Only catches
@@ -92,7 +185,93 @@ not just synthetic fixtures:
   gap. Fixed by only generating an "extreme" value when the schema
   actually declares a bound to violate.
 
-## Usage
+## Quick start
+
+No install needed (Node 18+):
+
+```bash
+npx @petrusdunker/audit-mcp scan ./path/to/mcp-server
+npx @petrusdunker/audit-mcp live npx -y @modelcontextprotocol/server-everything
+npx @petrusdunker/audit-mcp config   # check YOUR AI clients' MCP configs for plain-text keys
+```
+
+`config` reads the MCP config of the AI clients on your machine (Claude
+Code, Claude Desktop, Cursor, Windsurf, Gemini CLI, Codex, VS Code), or the
+files you pass, and flags any server whose `env`, `headers`, arguments or
+URL hold a credential as plain text. References like `${GITHUB_TOKEN}` or
+`${input:token}` are fine. It only reads, and found values are always
+masked. `scan` runs the same check on MCP config files inside a project
+(`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, ...).
+
+Or install it globally with `npm i -g @petrusdunker/audit-mcp` and run `audit-mcp scan .`
+
+### secure-ship: a guided pre-release check in Claude Code
+
+```bash
+npx @petrusdunker/audit-mcp install-skill            # for all your projects (~/.claude/skills)
+npx @petrusdunker/audit-mcp install-skill --project  # just this project
+```
+
+Then ask Claude "is this safe to ship?" (or type `/secure-ship`). The skill
+has Claude scan the project, check every serious finding against the code,
+explain it in plain words, propose fixes and ask before making them,
+re-scan, and end with a ship report: what was fixed, what only you can do
+(like rotating a leaked key), and what a scan can't cover (database rules,
+rate limits). Secrets stay masked throughout, and Claude won't rotate keys
+or rewrite git history on its own. The skill is pinned to the audit-mcp
+version that installed it.
+
+### Block leaked keys before they're committed
+
+```bash
+npx @petrusdunker/audit-mcp init-hook
+```
+
+This adds a git pre-commit hook that checks the files you're committing
+(the staged version, exactly what will go into the commit) for API keys and
+`.env` files, and stops the commit if it finds one. Values are masked in its
+output. If you already have a pre-commit hook, it's kept: the check is added
+at the top, and running `init-hook` again updates it rather than duplicating
+it. It also works with husky (`.husky/pre-commit`).
+
+- About 1–2 seconds per commit. It runs from npm's cache, so it also works
+  offline after the first run.
+- Blocks at `high` and above by default (`--fail-on medium` to be stricter).
+  Keys that look like test values in test files are only noted.
+- False positive? `git commit --no-verify` skips it once.
+- Run the same check by hand any time: `audit-mcp staged`.
+
+### Use it from Claude (or any MCP client)
+
+`audit-mcp serve` runs it as an MCP server, so you can ask your AI
+assistant "check this project for leaked keys and security holes".
+
+```bash
+# Claude Code: scans are limited to the folder you start it in
+claude mcp add audit-mcp -- npx -y @petrusdunker/audit-mcp serve
+
+# Any client (Claude Desktop, Cursor, ...): list the folders it may scan
+{ "mcpServers": { "audit-mcp": {
+    "command": "npx",
+    "args": ["-y", "@petrusdunker/audit-mcp", "serve", "--root", "/path/to/projects"] } } }
+```
+
+It has two tools, `scan_repo` and `check_mcp_configs`, and is built to be
+safe to hand to a model that might be prompt-injected:
+
+- **Read-only, local only.** There is no `live` or `probe` tool, because those
+  start or connect to other servers.
+- **Locked to your folders.** Every path is resolved (symlinks followed) and
+  must be inside a `--root` (default: the current folder). `..`, absolute
+  paths and links that lead elsewhere are refused.
+- **Secrets stay masked**, as in the CLI.
+- **Scanned text is treated as hostile.** Invisible and control characters
+  are stripped from tool names and file names before the model sees them,
+  and every result says it is data, not instructions.
+- `scan_repo` looks dependencies up on OSV.dev unless you pass
+  `check_dependencies: false`.
+
+## Usage (from source)
 
 ```bash
 npm install
@@ -127,20 +306,29 @@ means a call can have a real side effect, not just report on one.
 node dist/cli.js probe npx -y @modelcontextprotocol/server-everything
 ```
 
-Three rails are built into the command itself, not just documented:
+Four rails are built into the command itself, not just documented:
 
 1. **Stdio only — there's no `--url` option on this command at all.** A
    stdio target is something you're launching yourself, locally, right
    now; a URL could be anyone's remote infrastructure. This tool will not
    dynamically probe a target over the network.
-2. **Only tools whose name already passes the read-only heuristic
-   (`get_`/`read_`/`list_`/`fetch_`/...) are ever called.** Anything else
-   — anything that reads as mutating — is listed as skipped, never
-   invoked.
+2. **Only tools that pass every safety rule are called.** The name must
+   look read-only (`get_`/`read_`/`list_`/`fetch_`/...), the name and
+   description must not mention changing, sending or spending anything
+   (delete, update, send, email, pay, charge, post, deploy, ...), and the
+   tool must not declare `destructiveHint: true` or `readOnlyHint: false`.
+   Annotations can only *block* a call, never allow one: they are written
+   by the server itself, so a `readOnlyHint: true` label is not trusted.
+   Every skipped tool is listed with its reason. `--allow-writes` calls
+   them anyway, by your explicit choice (input is still malformed).
 3. **Every argument sent is deliberately malformed** (empty, wrong-typed,
    out-of-declared-bounds, oversized) — never real-looking data. The point
    is testing whether the tool validates its input, not using the tool for
    its real purpose.
+4. **The rate-limit burst only sends input that should be rejected**
+   (the tool's required fields left out), so it is never 10 real
+   executions. If no probed tool has required fields, the burst is
+   skipped.
 
 Even with those rails, "only calls read-only-named tools" is a heuristic
 about a name, not a guarantee about behavior — a tool can be named `get_x`
@@ -198,7 +386,7 @@ Published at [petrusdunker-prog/mcp-audit](https://github.com/petrusdunker-prog/
 repo:
 
 ```yaml
-- uses: petrusdunker-prog/mcp-audit@main
+- uses: petrusdunker-prog/mcp-audit@v0.4.0   # pin a release tag (or a commit SHA)
   with:
     path: .                                   # repo to scan, default "."
     fail-on: high                             # optional; omit to never fail the job on findings
@@ -222,6 +410,36 @@ whole scan. That pass's output also lands in the run's job summary. This is
 genuinely two scans in that mode (SARIF can't represent "new vs. resolved"
 the way a diff can), both still run after the point where alerts have
 already been uploaded.
+
+#### A badge for your README
+
+Put the action in its own workflow file, e.g. `.github/workflows/audit-mcp.yml`:
+
+```yaml
+name: audit-mcp
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: petrusdunker-prog/mcp-audit@v0.4.0
+        with:
+          fail-on: high
+```
+
+Then add its status badge to your README. It turns red when a push brings
+in a high or critical finding:
+
+```markdown
+[![audit-mcp](https://github.com/OWNER/REPO/actions/workflows/audit-mcp.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/audit-mcp.yml)
+```
+
+The badge shows the result of the latest run. It's a sign the checks ran and
+passed, not a guarantee that the project is secure.
 
 See `.github/workflows/ci.yml` for this repo's own CI, including a
 self-scan job that dogfoods the action — with a real baseline
@@ -257,10 +475,14 @@ version with a long-settled historical CVE, so it won't age out):
   prompt-injection check end-to-end.
 - `live-dynamic-probe/` — a runnable stdio server with a well-validated
   tool (negative control), a tool with no validation at all, a tool that
-  always hangs past the probe's timeout (validates the crash/timeout path
-  without actually crashing the process), and a mutating-named tool whose
-  handler throws if it's ever called — a hard check that the probe really
-  never auto-calls it.
+  always hangs past the probe's timeout (must be reported as "slow", not
+  a crash), and trap tools that log to `trap.log` if ever called: a
+  mutating name, side-effect words in the description, a
+  `destructiveHint: true` annotation, a falsely-labelled
+  `readOnlyHint: true` tool, and one with no required fields. The test
+  fails if any trap fires.
+- `live-probe-crash/` — a server whose first tool kills the process, to
+  check that a real crash is HIGH and the probe stops and says so.
 
 Everything else is read as text only, never executed. (The committed Slack
 token test is the exception that proves this isn't just a formality — it's
@@ -273,14 +495,12 @@ one-off manual checks used while building each phase — this is what CI runs.
 
 ## Known limitations
 
-- **Auth and secret checks pool findings across the whole scanned tree.**
-  Point them at one server's own directory, not a monorepo root containing
-  several unrelated servers — a sibling subfolder with real auth code will
-  mask a finding that a different subfolder genuinely has none. (Running
-  `scan .` on this very repo demonstrates it: the auth check sees the
-  `http-with-auth` fixture's auth code and the `http-no-auth` fixture's
-  missing auth together, and reports the former rather than flagging the
-  latter.) Scan each server's directory individually.
+- **The auth check follows relative imports only, two hops deep.** Auth
+  applied through a package alias, dependency injection or a framework's
+  config file may not be seen, which gives an "unclear" or "no auth"
+  verdict to verify by hand. (Since v0.1.1 each endpoint is judged on its
+  own, so a protected server in a monorepo no longer hides an unprotected
+  sibling.)
 - **Dependency check only resolves top-level `package-lock.json` entries**,
   not nested/hoisted workspace members — in an npm-workspaces monorepo,
   scan each workspace member's own directory (where its `package.json` is),
@@ -357,6 +577,17 @@ one-off manual checks used while building each phase — this is what CI runs.
    "accepting" a merely large number) — see `VALIDATION.md`.
 
 This closes out the originally-planned roadmap (phases 0-9) end to end.
+
+10. ~~No false all-clears~~ (v0.1.1): checks that can't run say so instead of reporting clean.
+11. ~~Leak coverage~~ (v0.2.0): masking, AI-provider keys, `config`, browser exposure, `.env` in
+    git, `--history`, `--gitleaks`.
+12. ~~Deep MCP checks~~ (v0.3.0): command injection, path traversal and SSRF traced from tool
+    input; network exposure; injection in returned text; misleading annotations; confidence.
+13. ~~Inside the coding workflow~~ (v0.4.0): `serve` (MCP server), the secure-ship skill,
+    `init-hook` / `staged`, badges, and release through npm trusted publishing.
+13.5. Next: scanning skill files, toxic flows across tools, an ignore file with reasons, and where
+    packages are downloaded from.
+14. Scan 50–100 public servers, disclose privately, publish the results.
 
 **Explicitly out of scope for this roadmap:** watching actual tool-call
 traffic in real time to catch a tool doing something beyond what it was

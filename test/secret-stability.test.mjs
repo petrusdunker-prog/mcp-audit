@@ -46,7 +46,9 @@ test("two different credential-sounding literals in the same file get different 
 // nothing here trips GitHub's own push protection the way a committed
 // fixture with this exact shape did — see test-fixtures/secret-known/
 // for why that case moved here instead.
-const FAKE_SLACK_TOKEN = ["xoxb", "0".repeat(12), "0".repeat(12), "A".repeat(24)].join("-");
+// Varied digits/letters: runs like "000000000000" are now (correctly)
+// treated as obviously synthetic placeholders.
+const FAKE_SLACK_TOKEN = ["xoxb", "730194826351", "482017395624", "Zq8vW2nLx9TbR4mK7pYc3HdJ"].join("-");
 
 test("slack-token pattern requires real digit-digit-random structure, not just the prefix", async () => {
   const realShaped = await scanWithContent(`export const TOKEN = "${FAKE_SLACK_TOKEN}";\n`);

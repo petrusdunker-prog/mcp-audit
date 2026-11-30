@@ -6,3 +6,6 @@ export { toSarif } from "./sarif.js";
 export { hasFindingAtOrAbove, severityRank, worseSeverity } from "./severity.js";
 export { diffReports, printDrift, driftToJson } from "./drift.js";
 export type { DriftReport, DriftEntry, DriftStatus, DriftSummary } from "./drift.js";
+export { auditConfigs } from "./modes/configAudit.js";
+export { createAuditServer, serveStdio } from "./mcpServer.js";
+export { formatReport } from "./report.js";

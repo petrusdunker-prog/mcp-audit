@@ -15,7 +15,7 @@ export const NARROW_NAME_PATTERN = /^(get|read|list|fetch|lookup|describe|view|c
 // legitimate, benign descriptions (e.g. "returns all environment
 // variables") during real-world testing and would have made this check
 // noisy to the point of being ignored.
-const MUTATING_ACTION_PATTERN =
+export const MUTATING_ACTION_PATTERN =
   /\b(delete|deletes|deleting|remove|removes|removing|write|writes|writing|overwrite|modify|modifies|modifying|update|updates|updating|create|creates|creating|exec(ute)?|executes|drop|sudo|\brm\b)\b/i;
 
 /**

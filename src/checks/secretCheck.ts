@@ -1,4 +1,8 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { walkRepo, walkLimitFindings } from "../fileWalk.js";
+import { lineOf } from "../lineOf.js";
+import { KNOWN_FORMAT_PATTERNS, isPlaceholderMatch, isFirebaseWebConfig, TEST_PATH } from "../secretPatterns.js";
+import { maskSecret } from "../mask.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { Finding } from "../types.js";
@@ -17,56 +21,38 @@ const SCAN_EXTENSIONS = new Set([
   ".toml",
   ".ini",
   ".env",
+  // Web files with inline scripts (single-file apps keep keys here).
+  ".html",
+  ".htm",
+  ".vue",
+  ".svelte",
+  ".astro",
+  // Other server languages (Python MCP servers are common).
+  ".py",
+  ".go",
+  ".rb",
+  ".php",
+  ".java",
+  ".kt",
+  ".cs",
+  ".rs",
+  // Scripts and config.
+  ".sh",
+  ".bash",
+  ".ps1",
+  ".tf",
+  ".tfvars",
+  ".properties",
+  ".conf",
+  ".cfg",
+  ".xml",
+  ".gradle",
+  ".mts",
+  ".cts",
 ]);
-const IGNORED_DIRS = new Set(["node_modules", "dist", "build", ".git", "coverage"]);
+
 const IGNORED_FILES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock"]);
 
-interface KnownPattern {
-  id: string;
-  label: string;
-  regex: RegExp;
-}
-
-// Specific, low-false-positive formats: if one of these matches, it's very
-// likely a real credential shape (as opposed to the generic heuristic below,
-// which is much noisier). Two of these are tightened beyond the obvious
-// prefix match, based on real false positives found scanning a public
-// repo (AgentValet/AgentValet) that itself handles/validates/documents
-// private keys and tokens:
-//  - private-key-block: the original matched just the header text, so any
-//    code *constructing* that header (e.g. a template literal wrapping a
-//    runtime value) matched with no real key material present. Real key
-//    material is a long base64 blob between the markers — require it.
-//  - slack-token: the original matched any xox[baprs]- prefix with enough
-//    trailing characters, so "xoxb-real-token-here" (a placeholder in a
-//    doc comment) matched. Real Slack tokens have a specific
-//    digit-digit-random shape; require it. (This exact fix mirrors one
-//    AgentValet's own secret-scanner script had already made, with a
-//    comment explaining the same false positive.)
-const KNOWN_FORMAT_PATTERNS: KnownPattern[] = [
-  { id: "aws-access-key-id", label: "AWS Access Key ID", regex: /AKIA[0-9A-Z]{16}/g },
-  { id: "github-token", label: "GitHub token", regex: /gh[pousr]_[A-Za-z0-9]{36,}/g },
-  { id: "github-pat-fine-grained", label: "GitHub fine-grained PAT", regex: /github_pat_[A-Za-z0-9_]{70,}/g },
-  { id: "slack-token", label: "Slack token", regex: /\bxox[baprs]-\d{9,}-\d{9,}-[A-Za-z0-9]{20,}/g },
-  { id: "stripe-live-key", label: "Stripe live secret key", regex: /sk_live_[0-9a-zA-Z]{20,}/g },
-  { id: "google-api-key", label: "Google API key", regex: /AIza[0-9A-Za-z\-_]{35}/g },
-  {
-    id: "private-key-block",
-    label: "Private key block",
-    regex: /-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\r\n]+[A-Za-z0-9+/=\s]{100,}/g,
-  },
-];
-
-// Applied to the full matched text of a known-format hit — unlike
-// PLACEHOLDER_PATTERN below (which only checks the generic heuristic's
-// captured value, anchored at the start), this searches anywhere in the
-// match, since a placeholder word can appear after a real-looking prefix
-// ("ghp_EXAMPLEonlyNotARealToken...", or AWS's own canonical
-// "AKIAIOSFODNN7EXAMPLE" — literally AWS's documented example key). Safe to
-// check broadly here: a real high-entropy credential matching one of these
-// tight formats essentially never coincidentally spells an English word.
-const KNOWN_FORMAT_PLACEHOLDER_PATTERN =
-  /example|placeholder|dummy|fake|changeme|change[_-]me|insert|replace|notreal|not[_-]a[_-]real|\byour\b/i;
 
 // Generic signal: a string literal assigned to a credential-sounding name.
 // Much noisier than the known-format patterns — flagged at lower severity
@@ -77,23 +63,71 @@ const GENERIC_ASSIGNMENT_PATTERN =
 const PLACEHOLDER_PATTERN =
   /^(your|my|xxx+|placeholder|change[_-]?me|example|dummy|test|fake|insert|replace|\.\.\.|null|undefined)/i;
 
-async function walk(dir: string, files: string[] = []): Promise<string[]> {
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return files;
-  }
-  for (const entry of entries) {
-    if (IGNORED_DIRS.has(entry.name) || IGNORED_FILES.has(entry.name)) continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await walk(full, files);
-    } else if (SCAN_EXTENSIONS.has(path.extname(entry.name)) || entry.name.startsWith(".env")) {
-      files.push(full);
+/** Files the secret scan reads (by name). */
+export function isSecretScanFile(name: string): boolean {
+  const base = path.basename(name);
+  return !IGNORED_FILES.has(base) && (SCAN_EXTENSIONS.has(path.extname(base)) || base.startsWith(".env"));
+}
+
+/** Secret findings for one file's text. `rel` is the path shown in reports. */
+export function scanTextForSecrets(content: string, rel: string): { findings: Finding[]; knownHits: number; genericHits: number } {
+  const findings: Finding[] = [];
+  let knownHits = 0;
+  let genericHits = 0;
+  for (const pattern of KNOWN_FORMAT_PATTERNS) {
+    const regex = new RegExp(pattern.regex);
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(content))) {
+      if (isPlaceholderMatch(pattern, match[0])) continue;
+      if (pattern.validate && !pattern.validate(match[0])) continue;
+      knownHits++;
+      // Hash of the matched text, not position — same reasoning as the
+      // generic check's id below: stable across unrelated edits, and
+      // lets two different real matches of the same pattern in one file
+      // show up as distinct findings instead of colliding.
+      const matchHash = createHash("sha1").update(match[0]).digest("hex").slice(0, 10);
+      if (pattern.id === "google-api-key" && isFirebaseWebConfig(content, match.index)) {
+        knownHits--;
+        findings.push({
+          id: `secret.firebase-web-key.${rel}.${matchHash}`,
+          severity: "low",
+          title: `Firebase web API key in ${rel} (public by design)`,
+          detail: `This Google-format key (${maskSecret(match[0])}) is part of a Firebase web config, which every visitor's browser receives anyway, so the key itself isn't the risk. What protects your data is Firebase Security Rules: make sure the database isn't still in "test mode" (open to anyone), and restrict the key to your domains in Google Cloud.`,
+          location: { file: rel, line: lineOf(content, match.index) },
+        });
+        continue;
+      }
+      findings.push({
+        id: `secret.known.${pattern.id}.${rel}.${matchHash}`,
+        severity: TEST_PATH.test(rel) ? "medium" : "critical",
+        title: TEST_PATH.test(rel) ? `${pattern.label} shape in test file ${rel} (likely a fake, verify)` : `Likely ${pattern.label} found in ${rel}`,
+        detail: `Matched the known shape of ${/^[AEIOU]/i.test(pattern.label) ? "an" : "a"} ${pattern.label} (${maskSecret(match[0])}). If this is real, rotate the credential and scrub it from git history, not just this file.`,
+        location: { file: rel, line: lineOf(content, match.index) },
+      });
     }
   }
-  return files;
+
+  const genericRegex = new RegExp(GENERIC_ASSIGNMENT_PATTERN);
+  let match: RegExpExecArray | null;
+  while ((match = genericRegex.exec(content))) {
+    const value = match[2];
+    if (PLACEHOLDER_PATTERN.test(value)) continue;
+    genericHits++;
+    // Identity is the matched keyword+value, not the character offset —
+    // an unrelated edit earlier in the file shifts every later offset,
+    // which would otherwise make drift detection (Phase 7) see the same
+    // literal match as "resolved" and "new" on the next run for no real
+    // reason. Hash just keeps the id short and filename-safe.
+    const matchHash = createHash("sha1").update(`${match[1]}:${value}`).digest("hex").slice(0, 10);
+    findings.push({
+      id: `secret.generic.${rel}.${matchHash}`,
+      severity: "medium",
+      title: `Possible hardcoded credential in ${rel}`,
+      detail: `Found a string literal assigned to a credential-sounding name: ${match[1]} = "${maskSecret(value)}". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.`,
+      location: { file: rel, line: lineOf(content, match.index) },
+    });
+  }
+  return { findings, knownHits, genericHits };
 }
 
 /**
@@ -105,7 +139,8 @@ async function walk(dir: string, files: string[] = []): Promise<string[]> {
  * convincing-looking test fixture.
  */
 export async function checkSecrets(repoPath: string): Promise<Finding[]> {
-  const files = await walk(repoPath);
+  const walk = await walkRepo(repoPath, (name) => isSecretScanFile(name));
+  const files = walk.files;
   const findings: Finding[] = [];
   let knownHits = 0;
   let genericHits = 0;
@@ -117,50 +152,13 @@ export async function checkSecrets(repoPath: string): Promise<Finding[]> {
     } catch {
       continue;
     }
-    const rel = toRelPosix(repoPath, file);
-
-    for (const pattern of KNOWN_FORMAT_PATTERNS) {
-      const regex = new RegExp(pattern.regex);
-      let match: RegExpExecArray | null;
-      while ((match = regex.exec(content))) {
-        if (KNOWN_FORMAT_PLACEHOLDER_PATTERN.test(match[0])) continue;
-        knownHits++;
-        // Hash of the matched text, not position — same reasoning as the
-        // generic check's id below: stable across unrelated edits, and
-        // lets two different real matches of the same pattern in one file
-        // show up as distinct findings instead of colliding.
-        const matchHash = createHash("sha1").update(match[0]).digest("hex").slice(0, 10);
-        findings.push({
-          id: `secret.known.${pattern.id}.${rel}.${matchHash}`,
-          severity: "critical",
-          title: `Likely ${pattern.label} found in ${rel}`,
-          detail: `Matched the known shape of a ${pattern.label}. If this is real, rotate the credential and scrub it from git history, not just this file.`,
-          location: { file: rel },
-        });
-      }
-    }
-
-    const genericRegex = new RegExp(GENERIC_ASSIGNMENT_PATTERN);
-    let match: RegExpExecArray | null;
-    while ((match = genericRegex.exec(content))) {
-      const value = match[2];
-      if (PLACEHOLDER_PATTERN.test(value)) continue;
-      genericHits++;
-      // Identity is the matched keyword+value, not the character offset —
-      // an unrelated edit earlier in the file shifts every later offset,
-      // which would otherwise make drift detection (Phase 7) see the same
-      // literal match as "resolved" and "new" on the next run for no real
-      // reason. Hash just keeps the id short and filename-safe.
-      const matchHash = createHash("sha1").update(`${match[1]}:${value}`).digest("hex").slice(0, 10);
-      findings.push({
-        id: `secret.generic.${rel}.${matchHash}`,
-        severity: "medium",
-        title: `Possible hardcoded credential in ${rel}`,
-        detail: `Found a string literal assigned to a credential-sounding name: "${match[0].slice(0, 80)}". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.`,
-        location: { file: rel },
-      });
-    }
+    const r = scanTextForSecrets(content, toRelPosix(repoPath, file));
+    findings.push(...r.findings);
+    knownHits += r.knownHits;
+    genericHits += r.genericHits;
   }
+
+  findings.push(...walkLimitFindings("secret", "Secret scan", repoPath, walk));
 
   findings.push({
     id: "secret.summary",

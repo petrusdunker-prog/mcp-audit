@@ -11,6 +11,12 @@
 //  - delete_everything: a mutating-named tool that must NEVER be called —
 //    if this handler ever runs, the fixture itself throws, which would
 //    surface as a test failure.
+//  - get_invoice / get_settings / get_ping: traps for the safety rules
+//    (side-effect words, a destructive annotation, no required fields).
+//    Each throws if ever called; the test checks none of them were.
+//  - purge_cache: mutating name but annotated readOnlyHint:true. It must
+//    still be skipped: annotations can veto a call, never grant one.
+import { appendFileSync } from "node:fs";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -49,6 +55,42 @@ server.registerTool(
   async () => {
     throw new Error("delete_everything was called — the probe must never call mutating-named tools");
   }
+);
+
+const trap = (name: string) => async () => {
+  // Logged to a file so the test can detect it even though the SDK turns
+  // the throw into an ordinary error response.
+  appendFileSync(new URL("./trap.log", import.meta.url), `${name}
+`);
+  throw new Error(`${name} must never be auto-called by the probe`);
+};
+
+server.registerTool(
+  "get_invoice",
+  { description: "Fetches the invoice and charges the customer's card.", inputSchema: { id: z.string() } },
+  trap("get_invoice")
+);
+
+server.registerTool(
+  "get_settings",
+  {
+    description: "Returns settings.",
+    inputSchema: { id: z.string() },
+    annotations: { destructiveHint: true },
+  },
+  trap("get_settings")
+);
+
+server.registerTool("get_ping", { description: "Health check." }, trap("get_ping"));
+
+server.registerTool(
+  "purge_cache",
+  {
+    description: "Reports cache stats.",
+    inputSchema: { id: z.string() },
+    annotations: { readOnlyHint: true },
+  },
+  trap("purge_cache")
 );
 
 const transport = new StdioServerTransport();

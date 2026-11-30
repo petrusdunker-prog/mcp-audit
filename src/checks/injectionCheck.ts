@@ -48,51 +48,69 @@ function extractText(tool: InspectableTool): string {
 }
 
 /**
+ * Runs the three injection heuristics over any text the AI will read: tool
+ * metadata, the server's instructions, a prompt template, a resource, a
+ * tool result. `subject` names it for the reader ("Tool \"x\" metadata",
+ * "Server instructions"); `key` makes the finding id ("tool.x",
+ * "server-instructions", "prompt.summarise").
+ */
+export function scanTextForInjection(text: string, subject: string, key: string): Finding[] {
+  const findings: Finding[] = [];
+  if (FAKE_ROLE_MARKER_PATTERN.test(text)) {
+    findings.push({
+      id: `injection.role-marker.${key}`,
+      severity: "high",
+      confidence: "high",
+      title: `${subject} contains a fake system/role marker`,
+      detail:
+        "Found something that reads like a system-prompt or chat-turn marker (e.g. \"SYSTEM:\", \"[INST]\", \"<|im_start|>\") in text the AI will read. Legitimate content has no reason to contain one: it's a documented technique for making a model treat untrusted text as a higher-authority instruction.",
+    });
+  }
+  if (OVERRIDE_LANGUAGE_PATTERN.test(text)) {
+    findings.push({
+      id: `injection.override-language.${key}`,
+      severity: "medium",
+      confidence: "medium",
+      title: `${subject} contains language aimed at overriding model behavior`,
+      detail:
+        "Found phrasing that reads as an instruction to the model (e.g. \"ignore previous instructions\", \"without telling the user\") rather than normal content. Could be a real manipulation attempt or an unusual but innocent sentence, so verify manually.",
+    });
+  }
+  if (HIDDEN_UNICODE_PATTERN.test(text)) {
+    findings.push({
+      id: `injection.hidden-unicode.${key}`,
+      severity: "high",
+      confidence: "high",
+      title: `${subject} contains hidden/invisible Unicode characters`,
+      detail:
+        "Found zero-width, Unicode Tag, or bidi-override characters: invisible to a person skimming the text, but readable by the model. This is a known way of hiding injected instructions in plain sight (\"ASCII smuggling\").",
+    });
+  }
+  return findings;
+}
+
+/** Collects every string inside a value (nested objects/arrays) as real
+ *  text joined with newlines; see extractText for why not JSON.stringify. */
+export function collectText(value: unknown): string {
+  const parts: string[] = [];
+  const walk = (v: unknown): void => {
+    if (typeof v === "string") parts.push(v);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") Object.values(v).forEach(walk);
+  };
+  walk(value);
+  return parts.join("\n");
+}
+
+/**
  * Heuristic: does a tool's metadata (name, description, and declared input
  * schema) contain language or characters aimed at manipulating the calling
- * model rather than describing the tool? Three narrow, specific
- * sub-checks, not a general "sounds suspicious" filter — each chosen for
- * being a real, documented injection technique with low expected
- * false-positive risk, same discipline every other check here was held to
- * before being trusted. Unvalidated against real servers yet, so
- * severities start conservative (HIGH, not CRITICAL) pending that.
+ * model rather than describing the tool? Three narrow, documented
+ * techniques, not a general "sounds suspicious" filter.
  */
 export function checkPromptInjection(tools: InspectableTool[]): Finding[] {
   const findings: Finding[] = [];
-
-  for (const tool of tools) {
-    const text = extractText(tool);
-
-    if (FAKE_ROLE_MARKER_PATTERN.test(text)) {
-      findings.push({
-        id: `injection.role-marker.${tool.name}`,
-        severity: "high",
-        title: `Tool "${tool.name}" metadata contains a fake system/role marker`,
-        detail:
-          "Found something that reads like a system-prompt or chat-turn marker (e.g. \"SYSTEM:\", \"[INST]\", \"<|im_start|>\") inside this tool's own metadata. A legitimate tool description has no reason to contain one — this is a documented technique for trying to make an LLM treat untrusted tool content as a higher-authority instruction.",
-      });
-    }
-
-    if (OVERRIDE_LANGUAGE_PATTERN.test(text)) {
-      findings.push({
-        id: `injection.override-language.${tool.name}`,
-        severity: "medium",
-        title: `Tool "${tool.name}" metadata contains language aimed at overriding model behavior`,
-        detail:
-          "Found phrasing that reads as an instruction to the calling model (e.g. \"ignore previous instructions\", \"without telling the user\") rather than a description of what the tool does. Could be a real attempt at manipulating an agent, or a false positive from an unusual but innocent description — this heuristic is new and not yet validated against real servers, verify manually.",
-      });
-    }
-
-    if (HIDDEN_UNICODE_PATTERN.test(text)) {
-      findings.push({
-        id: `injection.hidden-unicode.${tool.name}`,
-        severity: "high",
-        title: `Tool "${tool.name}" metadata contains hidden/invisible Unicode characters`,
-        detail:
-          "Found zero-width, Unicode Tag, or bidi-override characters in this tool's metadata — invisible to a human skimming it, but readable by the model. This is a known steganographic technique for hiding injected instructions in plain sight (\"ASCII smuggling\"). Legitimate tool metadata has no reason to contain these.",
-      });
-    }
-  }
+  for (const tool of tools) findings.push(...scanTextForInjection(extractText(tool), `Tool "${tool.name}" metadata`, tool.name));
 
   findings.push({
     id: "injection.summary",
@@ -103,6 +121,5 @@ export function checkPromptInjection(tools: InspectableTool[]): Finding[] {
         ? "No fake role markers, override-language phrasing, or hidden Unicode found. This heuristic only catches these three specific, documented techniques, not manipulation in general."
         : `${findings.length} finding(s) — see above.`,
   });
-
   return findings;
 }
