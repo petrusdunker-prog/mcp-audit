@@ -7,6 +7,7 @@ import { walkRepo } from "../fileWalk.js";
 import { toRelPosix } from "../relPath.js";
 import { TEST_PATH } from "../secretPatterns.js";
 import { checkToolAnnotations, type AnnotatedTool } from "./annotationCheck.js";
+import { checkToxicFlows, type FlowTool, type Leg } from "./toxicFlowCheck.js";
 import { findToolMeta, parseSource, findSinks, buildFileCtx, calleeName, memberPath, isInterpolated, type Node, type SinkMatcher, type SinkHit, type TaintScope, type FileCtx } from "../analysis/toolFlow.js";
 
 const SOURCE_EXT = new Set([".ts", ".js", ".mjs", ".cjs", ".tsx", ".jsx", ".mts", ".cts"]);
@@ -286,6 +287,20 @@ export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
   let toolFiles = 0;
   let pythonToolFiles = 0;
 
+  // Toxic flows are judged per server: the nearest folder with a
+  // package.json (a monorepo of separate servers isn't one server).
+  const flowTools = new Map<string, FlowTool[]>();
+  const proven = new Map<string, Set<Leg>>();
+  const rootCache = new Map<string, string>();
+  const serverOf = (rel: string): string => {
+    let dir = path.posix.dirname(rel);
+    const start = dir;
+    if (rootCache.has(start)) return rootCache.get(start)!;
+    while (dir !== "." && dir !== "/" && !existsSync(path.join(repoPath, dir, "package.json"))) dir = path.posix.dirname(dir);
+    rootCache.set(start, dir);
+    return dir;
+  };
+
   // Parse lazily and cache, so imported helper files are read once.
   const annotated: AnnotatedTool[] = [];
   const cache = new Map<string, FileCtx | null>();
@@ -329,8 +344,33 @@ export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
     const ctx = ctxFor(path.resolve(file));
     if (!ctx) continue;
     analysed++;
-    for (const kind of KINDS) findings.push(...findingsForHits(kind, rel, findSinks(ctx, kind.matcher, load)));
-    for (const m of findToolMeta(ctx.ast)) annotated.push({ name: m.name, description: m.description, annotations: m.annotations, location: { file: rel, line: m.line } });
+    const server = serverOf(rel);
+    for (const kind of KINDS) {
+      const hits = findSinks(ctx, kind.matcher, load);
+      findings.push(...findingsForHits(kind, rel, hits));
+      // What the code proves a tool can do, for the toxic-flow check.
+      for (const h of hits) {
+        const legs = proven.get(`${server}\u0000${h.tool}`) ?? new Set<Leg>();
+        if (kind.id === "path-traversal" && h.sink.startsWith("read:")) legs.add("private");
+        if (kind.id === "ssrf") (legs.add("untrusted"), legs.add("outbound"));
+        proven.set(`${server}\u0000${h.tool}`, legs);
+      }
+    }
+    for (const m of findToolMeta(ctx.ast)) {
+      annotated.push({ name: m.name, description: m.description, annotations: m.annotations, location: { file: rel, line: m.line } });
+      const list = flowTools.get(server) ?? [];
+      list.push({ name: m.name, description: m.description, location: { file: rel, line: m.line } });
+      flowTools.set(server, list);
+    }
+  }
+  // Tools found only through sink hits (no registerTool metadata) still count.
+  for (const [key, legs] of proven) {
+    const [server, name] = key.split("\u0000");
+    const list = flowTools.get(server) ?? [];
+    const t = list.find((x) => x.name === name);
+    if (t) t.provenLegs = [...legs];
+    else list.push({ name, provenLegs: [...legs] });
+    flowTools.set(server, list);
   }
 
   // A toolkit whose tools all open files by design (a reverse-engineering
@@ -377,6 +417,7 @@ export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
   findings.push(...grouped);
 
   findings.push(...checkToolAnnotations(annotated));
+  findings.push(...checkToxicFlows(flowTools));
 
   if (pythonToolFiles > 0) {
     findings.push({

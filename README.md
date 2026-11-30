@@ -9,10 +9,25 @@ authentication, vulnerable dependencies, leaked secrets, and overly broad tool
 permissions — the kind of issues that show up repeatedly across public MCP
 servers today.
 
-## Status: v0.4.0 (Phase 13: inside the coding workflow)
+## Status: v0.5.0 (Phase 13.5: skills, toxic flows, ignore file, package sources)
 
 Also runs as an MCP server (`serve`), a Claude skill (`install-skill`) and a
 pre-commit hook (`init-hook`). See the sections below.
+
+New in v0.5.0 (Phase 13.5):
+
+- **Agent skills:** every `SKILL.md` and the scripts beside it are checked
+  for hidden instructions, download-and-run (`curl | sh`), decode-and-run
+  payloads, and credentials or the environment handled next to a network
+  call. Quoted examples and negated rules ("never do X") don't count.
+- **Toxic flows:** flags a server whose tools together can read content
+  others control, reach private data and send data out, so text planted in
+  a web page or issue can chain them into a leak. Live and source modes.
+- **`.audit-mcp-ignore`:** accept findings with a required reason and an
+  optional expiry date (see below).
+- **Package sources:** custom or plain-http registries in `.npmrc` and
+  lockfiles, tokens in `.npmrc`, git/URL dependencies, and pip
+  `--extra-index-url` (the dependency-confusion setup).
 
 Three scan modes:
 
@@ -241,6 +256,28 @@ it. It also works with husky (`.husky/pre-commit`).
 - False positive? `git commit --no-verify` skips it once.
 - Run the same check by hand any time: `audit-mcp staged`.
 
+### Accepting a finding: `.audit-mcp-ignore`
+
+Put a `.audit-mcp-ignore` file in the scanned folder. One rule per line: a
+finding id (`*` matches anything), a colon, and **why** it's accepted.
+
+```
+# test fixtures use fake keys on purpose
+secret.*.test-fixtures/*      : fake keys used by our tests
+toolflow.ssrf.src/proxy.ts.*  : host is checked by the gateway until 2027-03-01
+```
+
+- A rule without a reason is reported and **not applied**.
+- `until YYYY-MM-DD` makes a rule expire. After that date it stops working
+  and is reported, so accepted risks get looked at again.
+- Hidden findings are always counted ("12 finding(s) hidden by
+  .audit-mcp-ignore"), and rules that match nothing are listed.
+- `scan`, `staged` (the pre-commit hook), the MCP server and the GitHub
+  Action all use it. `--no-ignore` shows everything; `--show-ids` prints ids
+  to copy into rules.
+- Review changes to this file like code (for example with CODEOWNERS): a rule
+  added in a pull request can hide a real problem.
+
 ### Use it from Claude (or any MCP client)
 
 `audit-mcp serve` runs it as an MCP server, so you can ask your AI
@@ -386,7 +423,7 @@ Published at [petrusdunker-prog/mcp-audit](https://github.com/petrusdunker-prog/
 repo:
 
 ```yaml
-- uses: petrusdunker-prog/mcp-audit@v0.4.0   # pin a release tag (or a commit SHA)
+- uses: petrusdunker-prog/mcp-audit@v0.5.0   # pin a release tag (or a commit SHA)
   with:
     path: .                                   # repo to scan, default "."
     fail-on: high                             # optional; omit to never fail the job on findings
@@ -426,7 +463,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: petrusdunker-prog/mcp-audit@v0.4.0
+      - uses: petrusdunker-prog/mcp-audit@v0.5.0
         with:
           fail-on: high
 ```
@@ -585,7 +622,7 @@ This closes out the originally-planned roadmap (phases 0-9) end to end.
     input; network exposure; injection in returned text; misleading annotations; confidence.
 13. ~~Inside the coding workflow~~ (v0.4.0): `serve` (MCP server), the secure-ship skill,
     `init-hook` / `staged`, badges, and release through npm trusted publishing.
-13.5. Next: scanning skill files, toxic flows across tools, an ignore file with reasons, and where
+13.5. ~~Skills, toxic flows, ignore file, package sources~~ (v0.5.0): scanning skill files, toxic flows across tools, an ignore file with reasons, and where
     packages are downloaded from.
 14. Scan 50–100 public servers, disclose privately, publish the results.
 

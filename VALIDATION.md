@@ -404,3 +404,82 @@ the npx commands to the installed version and refuses to overwrite an edited cop
 - **Same results as the full scan:** 27 public repos, each committed into a fresh repo: all 212
   secret findings from the full scan were also found by `staged`. None would have blocked a commit
   (all are medium generic or test values). The author's own three projects: clean, about 1s each.
+
+## Phase 13.5 step 1: agent skill scanning (2026-11-30)
+
+`skill.*` checks on every `SKILL.md` and the scripts in its folder (read, never run): invisible
+Unicode, override/hide-from-user phrasing, fake chat markers, long HTML comments, encoded blobs,
+download-and-run (`curl | sh`, `iwr | iex`), decode-and-run, credentials or the environment next to
+a network call, and request-capture URLs.
+
+- **Tests:** every hostile pattern caught (built at runtime, nothing malicious committed); our own
+  secure-ship skill and a typical setup skill stay clean; scripts outside skill folders are ignored.
+- **Real-world:** about 1,100 skills: 14 popular public skill repos (anthropics/skills,
+  obra/superpowers, K-Dense scientific skills, ...), the author's 45 installed skills and 212
+  plugin skills. The first run had 11 high findings in ordinary skills, and **all were false**:
+  1. quoting an attack to warn about it ("ignore previous instructions" as an example to resist);
+  2. negated rules ("**Never** write without telling the user", "do **not** silently copy");
+  3. `<system>` as a template placeholder, and attack tokens listed in documentation;
+  4. emoji ZWJ sequences (🧑‍🚀) counted as hidden characters;
+  5. a `~/.netrc` recommendation next to a curl example.
+  Fixed: quoted text and inline code are ignored for phrasing checks, negated rules don't count,
+  emoji joins are allowed, `<system>` and `.netrc` are dropped, and in SKILL.md credential + network
+  must be in the same command or code block (scripts keep a 3-line window).
+- **After:** every medium/high finding left is in skills that teach attacks (a bug-bounty pack and a
+  skill-auditor skill), whose files really do contain these patterns as examples. The author's own
+  skills: 0 findings. Plugin skills: 6 low notes.
+
+## Phase 13.5 step 2: toxic flows across tools (2026-11-30)
+
+`toxicflow.trifecta`: one server whose tools together can read content others control, reach
+private data and send data out. Tools are classified by verb + object in the tool name (the
+description only when the name has no verb). In source mode, legs proven by the code also count
+(a fetch of an input URL = in and out; a file read from input = private). Source mode groups tools
+by the nearest package.json, so a monorepo of separate servers isn't one server. Live mode also uses
+a free-form `url` parameter.
+
+- **Tests:** classification, the trifecta rule, a live fixture plus a `--safe` twin without the
+  outbound tool, and a monorepo where each server has only some of the legs.
+- **Live, real servers:** server-memory clean. **server-everything was flagged at first, and that
+  was wrong:** a notification to the client was counted as "sending out", and the generic words
+  "content" and "link" were counted as private and untrusted data. Fixed. Running the old
+  server-github (the textbook case) was blocked by the session's safety rules, because it needed a
+  placeholder token, so that's still to do.
+- **Source, 27 public repos with tool code:** 1 finding, and it's real: the reference "everything"
+  server's source has `get-env` (returns environment variables) and `gzip-file-as-resource` (code
+  tracing proves it fetches any URL), so injected text could leak the environment through a URL.
+  The live check misses it because the URL fetch isn't visible in the live tool list.
+- **Limit:** Go and Python servers (github-mcp-server is Go) are judged only in live mode.
+
+## Phase 13.5 step 3: `.audit-mcp-ignore` (2026-11-30)
+
+Accepted findings, each with a reason. Rules without a reason or past their `until` date are
+reported and not applied; `ignore.*` warnings and info findings can't be hidden; hidden findings
+are counted, unused rules are listed. Used by `scan`, `staged`, the MCP server and the Action;
+`--no-ignore`, `--show-ids`.
+
+- **Tests:** parsing, reasons, expiry, the summary and unused-rule notes; end to end through
+  `scan` (including `--fail-on` turning green) and `staged` (the hook).
+- **This repo:** six rules with reasons hide its 12 deliberate fixture/test findings. The text
+  self-scan now shows only things that matter.
+- **typescript-sdk:** three rules (tests, e2e tests, examples) hide its 84 placeholder credentials.
+  The 11 findings that matter (auth, DNS rebinding, deps) are untouched.
+
+## Phase 13.5 step 4: where packages come from (2026-11-30)
+
+`registry.*`: custom or plain-http registries in `.npmrc` (well-known private ones such as GitHub
+Packages are low), plain-text tokens in `.npmrc` (critical, masked), lockfile downloads from other
+hosts or git (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`), git/URL dependencies in
+`package.json`, and pip custom indexes and `--extra-index-url`.
+
+- **Tests:** every risky source caught with the token masked; a normal npm/yarn/PyPI project with
+  `${NPM_TOKEN}`, `npm:` aliases, `workspace:` and `file:` specs is clean.
+- **Speed:** line numbers are worked out only for flagged lockfile entries (the first draft did it
+  for every entry, which is quadratic on multi-MB lockfiles). Slowest repo: 1.8s.
+- **Real-world:** the 31 public repos used before and the author's 4 projects: 0 findings (all use
+  the normal registries). Then 7 public repos chosen because they use custom sources, to check the
+  check isn't blind: 14 findings, including a real one, a lockfile installing 3 packages over plain
+  `http://` from a company registry. Projects adding PyTorch's index with `--extra-index-url` were
+  first rated high. That is the exact setup behind the 2022 "torchtriton" attack, but it's very
+  common and the index is legitimate, so well-known public indexes are now medium, with that history
+  in the explanation.

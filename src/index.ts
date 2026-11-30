@@ -9,3 +9,4 @@ export type { DriftReport, DriftEntry, DriftStatus, DriftSummary } from "./drift
 export { auditConfigs } from "./modes/configAudit.js";
 export { createAuditServer, serveStdio } from "./mcpServer.js";
 export { formatReport } from "./report.js";
+export { parseIgnore, applyIgnore, applyIgnoreFile, IGNORE_FILE } from "./ignore.js";

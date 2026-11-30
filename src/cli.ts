@@ -35,6 +35,7 @@ async function assertDirectory(target: string): Promise<void> {
 interface OutputOpts {
   format?: "text" | "json" | "sarif";
   failOn?: Severity;
+  showIds?: boolean;
 }
 
 function emitReport(report: AuditReport, opts: OutputOpts): void {
@@ -46,7 +47,7 @@ function emitReport(report: AuditReport, opts: OutputOpts): void {
       console.log(toJson(report));
       break;
     default:
-      printReport(report);
+      printReport(report, { showIds: opts.showIds });
   }
 
   if (opts.failOn && hasFindingAtOrAbove(report, opts.failOn)) {
@@ -133,10 +134,12 @@ program
   .option("--write-baseline <file>", "save this scan's report for a future --baseline comparison")
   .option("--history", "also scan git history for keys deleted from the files but still in old commits")
   .option("--gitleaks", "also run gitleaks (if installed) over files and history, redacted")
+  .option("--no-ignore", "don't apply .audit-mcp-ignore (show every finding)")
+  .option("--show-ids", "print each finding's id (to copy into .audit-mcp-ignore)")
   .action(
     async (
       path: string,
-      opts: { format: string; failOn?: string; baseline?: string; writeBaseline?: string; history?: boolean; gitleaks?: boolean }
+      opts: { format: string; failOn?: string; baseline?: string; writeBaseline?: string; history?: boolean; gitleaks?: boolean; ignore: boolean; showIds?: boolean }
     ) => {
       try {
         await assertDirectory(path);
@@ -145,8 +148,8 @@ program
         process.exitCode = 2;
         return;
       }
-      const report = await auditSource(path, { history: opts.history === true, gitleaks: opts.gitleaks === true });
-      const outputOpts = { format: opts.format as OutputOpts["format"], failOn: opts.failOn as Severity | undefined };
+      const report = await auditSource(path, { history: opts.history === true, gitleaks: opts.gitleaks === true, ignore: opts.ignore });
+      const outputOpts = { format: opts.format as OutputOpts["format"], failOn: opts.failOn as Severity | undefined, showIds: opts.showIds === true };
 
       // Diff against the pre-existing baseline before possibly overwriting
       // it below — so `--baseline x --write-baseline x` means "compare
@@ -247,11 +250,12 @@ program
   .addOption(
     new Option("--fail-on <severity>", "exit 1 if any finding is at least this severe").choices(SEVERITIES).default("high")
   )
-  .action(async (opts: { format: string; failOn: Severity }) => {
+  .option("--no-ignore", "don't apply .audit-mcp-ignore")
+  .action(async (opts: { format: string; failOn: Severity; ignore: boolean }) => {
     const { auditStaged } = await import("./modes/stagedScan.js");
     let report: AuditReport;
     try {
-      report = await auditStaged();
+      report = await auditStaged(process.cwd(), { ignore: opts.ignore });
     } catch (err) {
       console.error(`audit-mcp: ${err instanceof Error ? err.message : String(err)}`);
       process.exitCode = 2;

@@ -10,6 +10,7 @@ import { VERSION } from "../version.js";
 import { redactReport } from "../mask.js";
 import { checkToolPermissions } from "../checks/permissionCheck.js";
 import { checkToolAnnotations } from "../checks/annotationCheck.js";
+import { checkToxicFlows } from "../checks/toxicFlowCheck.js";
 import { checkPromptInjection, scanTextForInjection, collectText } from "../checks/injectionCheck.js";
 
 export interface LiveTarget {
@@ -230,6 +231,7 @@ export async function auditLive(target: LiveTarget): Promise<AuditReport> {
     findings.push(...checkToolPermissions(tools));
     findings.push(...checkToolAnnotations(tools as { name: string; description?: string; annotations?: Record<string, boolean> }[]));
     findings.push(...checkPromptInjection(tools));
+    findings.push(...checkToxicFlows(new Map([[".", tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }))]])));
     findings.push(...(await auditReturnedText(client, target.readResources === true)));
   } catch (err) {
     findings.push(failureFinding(target, classifyConnectError(err)));

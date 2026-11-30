@@ -3,6 +3,7 @@ import path from "node:path";
 import type { AuditReport, Finding } from "../types.js";
 import { isSecretScanFile, scanTextForSecrets } from "../checks/secretCheck.js";
 import { redactReport } from "../mask.js";
+import { applyIgnoreFile } from "../ignore.js";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const ENV_FILE = /^\.env(\..+)?$/;
@@ -83,7 +84,7 @@ async function readStaged(top: string, names: string[]): Promise<{ texts: Map<st
  * differ), for secrets and for .env files. Offline and fast: no dependency
  * lookups and no code-flow analysis.
  */
-export async function auditStaged(cwd: string = process.cwd()): Promise<AuditReport> {
+export async function auditStaged(cwd: string = process.cwd(), opts: { ignore?: boolean } = {}): Promise<AuditReport> {
   let top: string;
   try {
     top = (await git(cwd, ["rev-parse", "--show-toplevel"])).toString("utf-8").trim();
@@ -144,5 +145,6 @@ export async function auditStaged(cwd: string = process.cwd()): Promise<AuditRep
     detail: `${names.length} file(s) staged. Only the staged content was read.`,
   });
 
-  return redactReport({ target: "staged changes", mode: "source", findings });
+  const report = redactReport({ target: "staged changes", mode: "source", findings });
+  return opts.ignore === false ? report : applyIgnoreFile(report, top);
 }

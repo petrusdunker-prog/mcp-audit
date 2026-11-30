@@ -103,6 +103,26 @@ const RULE_CATALOG: { prefix: string; rule: RuleInfo }[] = [
     rule: { id: "mcp-audit/tool-annotation-mismatch", name: "Tool annotations don't match behaviour", shortDescription: "A tool's readOnlyHint/destructiveHint contradicts what its name says it does" },
   },
   {
+    prefix: "registry.npmrc-token",
+    rule: { id: "mcp-audit/npmrc-token", name: "Registry token in .npmrc", shortDescription: "An npm registry token is stored as plain text in .npmrc" },
+  },
+  {
+    prefix: "registry.",
+    rule: { id: "mcp-audit/package-source", name: "Unusual package source", shortDescription: "Packages are installed from a custom or insecure registry, an extra index, or straight from git/URLs" },
+  },
+  {
+    prefix: "ignore.",
+    rule: { id: "mcp-audit/ignore-file", name: "Ignore file problem", shortDescription: "A rule in .audit-mcp-ignore has no reason or has expired, so it was not applied" },
+  },
+  {
+    prefix: "toxicflow.",
+    rule: { id: "mcp-audit/toxic-flow", name: "Toxic flow across tools", shortDescription: "One server's tools can read untrusted content, reach private data and send data out, so injected text can chain them into a leak" },
+  },
+  {
+    prefix: "skill.",
+    rule: { id: "mcp-audit/agent-skill-risk", name: "Risky agent skill", shortDescription: "A SKILL.md or its scripts hide instructions, download and run code, run hidden payloads or handle credentials next to a network call" },
+  },
+  {
     prefix: "injection.",
     rule: { id: "mcp-audit/prompt-injection", name: "Prompt injection in tool metadata", shortDescription: "A tool description contains text that tries to steer the AI (role markers, override language, hidden Unicode)" },
   },

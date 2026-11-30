@@ -1,0 +1,16 @@
+# Findings this repo accepts on purpose. Each needs a reason (after the colon).
+# Shown as "N finding(s) hidden" in every report; run with --no-ignore to see them.
+
+# test-fixtures/ holds deliberately vulnerable code and fake keys: the tests
+# check that the scanner catches them.
+auth.http-no-auth-pattern.test-fixtures/* : deliberately unauthenticated fixture server
+secret.*.test-fixtures/* : fake keys in fixtures, built to look real so the checks can be tested
+
+# Tests that check secret handling contain fake credential-looking strings.
+secret.generic.test/* : fake tokens in tests of the secret scanner itself
+
+# frontend.test.mjs and phase11-acceptance.test.mjs name these variables on
+# purpose to test the browser-exposure check. Not used by any app.
+frontend.public-secret-var.VITE_ANTHROPIC_API_KEY : variable named in tests of the frontend check
+frontend.public-secret-var.VITE_OPENAI_API_KEY : variable named in tests of the frontend check
+frontend.public-secret-var.NEXT_PUBLIC_STRIPE_SECRET_KEY : variable named in tests of the frontend check

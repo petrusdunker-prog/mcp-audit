@@ -13,16 +13,6 @@
       }
     },
     {
-      "id": "auth.http-no-auth-pattern.test-fixtures/http-no-auth/index.ts",
-      "severity": "high",
-      "title": "HTTP endpoint test-fixtures/http-no-auth/index.ts has no authentication or restriction pattern",
-      "detail": "This file sets up an HTTP/SSE listener, and no inbound auth code (Authorization header check, API key check, OAuth, JWT) and no loopback/Origin restriction was found in it or the files it's connected to. This is a heuristic, not a guarantee — verify manually before treating it as confirmed. It also listens on every network interface (test-fixtures/http-no-auth/index.ts:17), so anyone on the same network can reach it.",
-      "location": {
-        "file": "test-fixtures/http-no-auth/index.ts",
-        "line": 12
-      }
-    },
-    {
       "id": "auth.http-auth-pattern-found.test-fixtures/http-with-auth/index.ts",
       "severity": "info",
       "title": "Inbound auth code found for HTTP endpoint test-fixtures/http-with-auth/index.ts",
@@ -39,129 +29,31 @@
       "detail": "0 had known vulnerabilities."
     },
     {
-      "id": "secret.generic.test/secret-stability.test.mjs.be78cdfa34",
-      "severity": "medium",
-      "title": "Possible hardcoded credential in test/secret-stability.test.mjs",
-      "detail": "Found a string literal assigned to a credential-sounding name: token = \"abcd… (16 chars)\". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.",
-      "location": {
-        "file": "test/secret-stability.test.mjs",
-        "line": 13
-      }
-    },
-    {
-      "id": "secret.generic.test/secret-stability.test.mjs.be78cdfa34",
-      "severity": "medium",
-      "title": "Possible hardcoded credential in test/secret-stability.test.mjs",
-      "detail": "Found a string literal assigned to a credential-sounding name: token = \"abcd… (16 chars)\". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.",
-      "location": {
-        "file": "test/secret-stability.test.mjs",
-        "line": 38
-      }
-    },
-    {
-      "id": "secret.generic.test/secret-stability.test.mjs.c42d94e306",
-      "severity": "medium",
-      "title": "Possible hardcoded credential in test/secret-stability.test.mjs",
-      "detail": "Found a string literal assigned to a credential-sounding name: apiKey = \"zzzz… (16 chars)\". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.",
-      "location": {
-        "file": "test/secret-stability.test.mjs",
-        "line": 38
-      }
-    },
-    {
-      "id": "secret.generic.test/secret-stability.test.mjs.c8301eea4f",
-      "severity": "medium",
-      "title": "Possible hardcoded credential in test/secret-stability.test.mjs",
-      "detail": "Found a string literal assigned to a credential-sounding name: TOKEN = \"${FA… (19 chars)\". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.",
-      "location": {
-        "file": "test/secret-stability.test.mjs",
-        "line": 54
-      }
-    },
-    {
-      "id": "secret.generic.test/secret-stability.test.mjs.d521e11505",
-      "severity": "medium",
-      "title": "Possible hardcoded credential in test/secret-stability.test.mjs",
-      "detail": "Found a string literal assigned to a credential-sounding name: TOKEN = \"xoxb… (20 chars)\". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.",
-      "location": {
-        "file": "test/secret-stability.test.mjs",
-        "line": 60
-      }
-    },
-    {
-      "id": "secret.generic.test-fixtures/secret-generic/config.ts.5c898f7e46",
-      "severity": "medium",
-      "title": "Possible hardcoded credential in test-fixtures/secret-generic/config.ts",
-      "detail": "Found a string literal assigned to a credential-sounding name: apiKey = \"a1b2… (20 chars)\". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.",
-      "location": {
-        "file": "test-fixtures/secret-generic/config.ts",
-        "line": 6
-      }
-    },
-    {
-      "id": "secret.known.aws-access-key-id.test-fixtures/secret-known/config.ts.d9a455fe1a",
-      "severity": "medium",
-      "title": "AWS Access Key ID shape in test file test-fixtures/secret-known/config.ts (likely a fake, verify)",
-      "detail": "Matched the known shape of an AWS Access Key ID (AKIA… (20 chars)). If this is real, rotate the credential and scrub it from git history, not just this file.",
-      "location": {
-        "file": "test-fixtures/secret-known/config.ts",
-        "line": 18
-      }
-    },
-    {
-      "id": "secret.known.private-key-block.test-fixtures/secret-known/config.ts.c5248121ae",
-      "severity": "medium",
-      "title": "Private key block shape in test file test-fixtures/secret-known/config.ts (likely a fake, verify)",
-      "detail": "Matched the known shape of a Private key block (----… (161 chars)). If this is real, rotate the credential and scrub it from git history, not just this file.",
-      "location": {
-        "file": "test-fixtures/secret-known/config.ts",
-        "line": 20
-      }
-    },
-    {
       "id": "secret.summary",
       "severity": "info",
-      "title": "Scanned 95 file(s) for leaked secrets",
+      "title": "Scanned 103 file(s) for leaked secrets",
       "detail": "2 known-format match(es), 6 generic suspicious-assignment match(es)."
-    },
-    {
-      "id": "frontend.public-secret-var.VITE_ANTHROPIC_API_KEY",
-      "severity": "medium",
-      "confidence": "low",
-      "title": "VITE_ANTHROPIC_API_KEY has a browser-public prefix, but it is a key for a provider whose keys must stay on a server (only in test files)",
-      "detail": "The VITE_ prefix tells the framework this value is safe to make public: it gets built into browser JavaScript wherever client code uses it, where any visitor can read it. Found in: test/frontend.test.mjs. Move the call that needs this key to a server route or edge function, keep the key in a variable WITHOUT the public prefix, and rotate it if it was ever deployed.",
-      "location": {
-        "file": "test/frontend.test.mjs",
-        "line": 45
-      }
-    },
-    {
-      "id": "frontend.public-secret-var.NEXT_PUBLIC_STRIPE_SECRET_KEY",
-      "severity": "medium",
-      "confidence": "low",
-      "title": "NEXT_PUBLIC_STRIPE_SECRET_KEY has a browser-public prefix, but its name says it is secret (only in test files)",
-      "detail": "The NEXT_PUBLIC_ prefix tells the framework this value is safe to make public: it gets built into browser JavaScript wherever client code uses it, where any visitor can read it. Found in: test/frontend.test.mjs. Move the call that needs this key to a server route or edge function, keep the key in a variable WITHOUT the public prefix, and rotate it if it was ever deployed.",
-      "location": {
-        "file": "test/frontend.test.mjs",
-        "line": 45
-      }
-    },
-    {
-      "id": "frontend.public-secret-var.VITE_OPENAI_API_KEY",
-      "severity": "medium",
-      "confidence": "low",
-      "title": "VITE_OPENAI_API_KEY has a browser-public prefix, but it is a key for a provider whose keys must stay on a server (only in test files)",
-      "detail": "The VITE_ prefix tells the framework this value is safe to make public: it gets built into browser JavaScript wherever client code uses it, where any visitor can read it. Found in: test/frontend.test.mjs, test/phase11-acceptance.test.mjs. Move the call that needs this key to a server route or edge function, keep the key in a variable WITHOUT the public prefix, and rotate it if it was ever deployed.",
-      "location": {
-        "file": "test/frontend.test.mjs",
-        "line": 100
-      }
     },
     {
       "id": "toolflow.summary",
       "severity": "info",
       "title": "Followed tool input in 3 of 3 JS/TS file(s) that define MCP tools",
       "detail": "0 risky flow(s) found."
+    },
+    {
+      "id": "skill.summary",
+      "severity": "info",
+      "title": "Checked 1 agent skill(s) (1 file(s))",
+      "detail": "SKILL.md files and the scripts next to them were read (never run) for hidden instructions, download-and-run commands, hidden payloads and credential theft."
+    },
+    {
+      "id": "ignore.summary",
+      "severity": "info",
+      "title": "12 finding(s) hidden by .audit-mcp-ignore (6 rule(s))",
+      "detail": "auth.http-no-auth-pattern.test-fixtures/* (1): deliberately unauthenticated fixture server; secret.generic.test/* (5): fake tokens in tests of the secret scanner itself; secret.*.test-fixtures/* (3): fake keys in fixtures, built to look real so the checks can be tested; frontend.public-secret-var.VITE_ANTHROPIC_API_KEY (1): variable named in tests of the frontend check; frontend.public-secret-var.NEXT_PUBLIC_STRIPE_SECRET_KEY (1): variable named in tests of the frontend check; frontend.public-secret-var.VITE_OPENAI_API_KEY (1): variable named in tests of the frontend check. Run with --no-ignore to see them.",
+      "location": {
+        "file": ".audit-mcp-ignore"
+      }
     }
   ]
 }
