@@ -425,7 +425,7 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: petrusdunker-prog/mcp-audit@v0.4.0
         with:
           fail-on: high
