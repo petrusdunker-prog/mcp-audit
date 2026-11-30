@@ -4,7 +4,7 @@
   "description": "Security auditor for MCP (Model Context Protocol) servers — static source scans, live tool-list introspection, drift detection, and dynamic probing.",
   "type": "module",
   "bin": {
-    "audit-mcp": "./dist/cli.js"
+    "audit-mcp": "dist/cli.js"
   },
   "files": [
     "dist",

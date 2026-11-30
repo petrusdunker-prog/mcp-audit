@@ -35,4 +35,5 @@ jobs:
             echo "Tag $GITHUB_REF_NAME doesn't match package.json version $v" >&2
             exit 1
           fi
-      - run: npm publish --access public
+      # verbose: npm only says WHY a trusted-publishing login failed at this level
+      - run: npm publish --access public --loglevel verbose
