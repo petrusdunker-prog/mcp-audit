@@ -8,11 +8,20 @@ import { toRelPosix } from "../relPath.js";
 import { TEST_PATH } from "../secretPatterns.js";
 import { checkToolAnnotations, type AnnotatedTool } from "./annotationCheck.js";
 import { checkToxicFlows, type FlowTool, type Leg } from "./toxicFlowCheck.js";
-import { findToolMeta, parseSource, findSinks, buildFileCtx, calleeName, memberPath, isInterpolated, type Node, type SinkMatcher, type SinkHit, type TaintScope, type FileCtx } from "../analysis/toolFlow.js";
+import { scanTextForInjection } from "./injectionCheck.js";
+import { parsePythonDefs, isHandwrittenPythonServer, type PyTool } from "../analysis/pythonTools.js";
+import { findPythonSinks } from "../analysis/pythonFlow.js";
+import { findGoSinks, goToolMeta } from "../analysis/goFlow.js";
+import { findToolMeta, toolCodeEffects, parseSource, findSinks, buildFileCtx, calleeName, memberPath, isInterpolated, type Node, type SinkMatcher, type SinkHit, type TaintScope, type FileCtx } from "../analysis/toolFlow.js";
 
 const SOURCE_EXT = new Set([".ts", ".js", ".mjs", ".cjs", ".tsx", ".jsx", ".mts", ".cts"]);
 const DEV_ONLY = /(^|\/)(dev|scripts|mocks?|__mocks__|examples?)\/|\.examples?\.[cm]?[jt]sx?$/i;
-const HAS_TOOLS = /registerTool\s*\(|\.tool\s*\(|CallToolRequestSchema/;
+const HAS_TOOLS = /registerTool\s*\(|\.tool\s*\(|CallToolRequestSchema|setRequestHandler\s*\(\s*['"`]tools\/call/;
+
+/** The prompt-injection checks, run on a tool description read from source. */
+function descriptionFindings(tool: string, description: string, location: { file: string; line?: number }): Finding[] {
+  return scanTextForInjection(description, `Tool "${tool}" description`, `tool.${tool}`).map((f) => ({ ...f, location }));
+}
 
 // ------------------------------------------------------------- imports
 /** Local names bound to a module's exports in this file: named imports
@@ -206,6 +215,10 @@ interface Kind {
   title: (h: SinkHit) => string;
   why: string;
   fix: string;
+  /** Fix advice for Python findings, when it differs. */
+  fixPy?: string;
+  /** Fix advice for Go findings, when it differs. */
+  fixGo?: string;
   /** Severity for an unvalidated direct / indirect hit. */
   severe: (h: SinkHit) => Severity;
 }
@@ -220,6 +233,8 @@ const KINDS: Kind[] = [
         : `Tool "${h.tool}" runs code or shell commands built from its input (${h.sink})`,
     why: "Tool input is written by the AI, and the AI can be steered by anything it reads (a web page, an issue, a file). Input that reaches a shell or eval lets that text run commands on the machine hosting this server.",
     fix: "Avoid the shell: use execFile/spawn with a fixed program and an array of arguments, check input against a strict allowlist, and never pass it to eval/new Function.",
+    fixPy: "Avoid the shell: call subprocess.run([...], shell=False) with a fixed program and a list of arguments (use shlex.quote only if a shell is unavoidable), check input against a strict allowlist, and never pass it to eval/exec.",
+    fixGo: "Avoid the shell: call exec.Command with a fixed program and separate arguments (never \"sh\", \"-c\" with input), and check input against a strict allowlist.",
     severe: (h) => (/program from tool input/.test(h.sink) ? "high" : h.path === "direct" ? "critical" : "high"),
   },
   {
@@ -233,6 +248,8 @@ const KINDS: Kind[] = [
           : `Tool "${h.tool}" reads files at a path from its input (${h.sink.slice(5)})`,
     why: "No check keeps the path inside an allowed folder, so input like ../../.ssh/id_rsa or an absolute path reaches any file this server can open. Tool input is written by the AI, which can be steered by text it reads.",
     fix: "Resolve the path (path.resolve + fs.realpath to follow symlinks), then reject it unless it is inside an allowed root (path.relative(root, p) must not start with '..' and must not be absolute).",
+    fixPy: "Resolve the path (Path(p).resolve(), which follows symlinks), then reject it unless it is inside an allowed root (resolved.is_relative_to(root)). Note that root / p with an absolute p ignores root entirely.",
+    fixGo: "Clean and resolve the path (filepath.Abs, filepath.EvalSymlinks), then reject it unless it is inside an allowed root (filepath.Rel must not start with \"..\"), or use os.Root (Go 1.24+) to confine file access.",
     severe: (h) => (h.sink.startsWith("write:") ? "critical" : h.sink.startsWith("mkdir:") ? "medium" : "high"),
   },
   {
@@ -241,6 +258,8 @@ const KINDS: Kind[] = [
     title: (h) => `Tool "${h.tool}" fetches a URL whose host comes from its input (${h.sink})`,
     why: "Input can point the request at http://169.254.169.254/ (cloud servers hand out credentials there), http://localhost:... or other internal services that trust requests from this machine, and the response may flow back to the AI.",
     fix: "Parse with new URL(), allow only https and an explicit list of hostnames, and after DNS lookup reject private, loopback and link-local addresses (or use a filtering agent such as request-filtering-agent). Don't follow redirects to other hosts.",
+    fixPy: "Parse with urllib.parse.urlparse(), allow only https and an explicit list of hostnames, and after DNS lookup reject private, loopback and link-local addresses (ipaddress.ip_address(...).is_private). Don't follow redirects to other hosts (follow_redirects=False / allow_redirects=False).",
+    fixGo: "Parse with url.Parse, allow only https and an explicit list of hostnames, and reject private, loopback and link-local addresses after DNS lookup (a custom net.Dialer Control func can enforce this). Set CheckRedirect to refuse other hosts.",
     severe: () => "high",
   },
 ];
@@ -269,7 +288,7 @@ export function findingsForHits(kind: Kind, rel: string, hits: SinkHit[]): Findi
       title: kind.title(h),
       detail: `${kind.why} ${h.path === "direct" ? "The input is written straight into the call" : `The input reaches it ${h.via ? `through the helper ${h.via}()` : "through a variable"}`}. ${
         h.validated ? "Some check on the input was found first, so severity is lowered: make sure it really is a strict allowlist. " : ""
-      }Fix: ${kind.fix}`,
+      }Fix: ${where.endsWith(".py") ? kind.fixPy ?? kind.fix : where.endsWith(".go") ? kind.fixGo ?? kind.fix : kind.fix}`,
       location: { file: where, line: h.line },
     });
   }
@@ -277,15 +296,21 @@ export function findingsForHits(kind: Kind, rel: string, hits: SinkHit[]): Findi
 }
 
 /**
- * Follows MCP tool input (JS/TS) to dangerous calls. Python servers are not
- * analysed yet; that's reported so it never reads as a clean result.
+ * Follows MCP tool input to dangerous calls: JS/TS fully parsed, Python
+ * (@mcp.tool functions) read line by line. Low-level Python servers are not
+ * followed yet; that's reported so it never reads as a clean result.
  */
 export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
-  const walk = await walkRepo(repoPath, (n) => SOURCE_EXT.has(path.extname(n)) || n.endsWith(".py"));
+  const walk = await walkRepo(repoPath, (n) => SOURCE_EXT.has(path.extname(n)) || n.endsWith(".py") || n.endsWith(".go"));
   const findings: Finding[] = [];
   let analysed = 0;
   let toolFiles = 0;
   let pythonToolFiles = 0;
+  let pythonUnfollowed = 0;
+  const pythonHandwritten: string[] = [];
+  let goToolFiles = 0;
+  /** Python/Go files whose analysis failed (reported, never a silent pass). */
+  const notAnalysed: string[] = [];
 
   // Toxic flows are judged per server: the nearest folder with a
   // package.json (a monorepo of separate servers isn't one server).
@@ -335,8 +360,80 @@ export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
     } catch {
       continue;
     }
+    if (file.endsWith(".go")) {
+      if (/_test\.go$/.test(file) || !/\bCallToolRequest\b/.test(code)) continue;
+      // The line-based readers must never take the whole scan down.
+      let res: ReturnType<typeof findGoSinks>;
+      let meta: ReturnType<typeof goToolMeta>;
+      try {
+        res = findGoSinks(code);
+        meta = goToolMeta(code);
+      } catch {
+        notAnalysed.push(rel);
+        continue;
+      }
+      const { hits, handlers } = res;
+      if (handlers === 0) continue;
+      goToolFiles++;
+      const server = serverOf(rel);
+      for (const t of meta) {
+        if (t.description) findings.push(...descriptionFindings(t.name, t.description, { file: rel, line: t.line }));
+        const list = flowTools.get(server) ?? [];
+        list.push({ name: t.name, description: t.description, location: { file: rel, line: t.line } });
+        flowTools.set(server, list);
+      }
+      for (const kind of KINDS) {
+        const kh = hits.filter((h) => h.kind === kind.id).map((h) => h.hit);
+        findings.push(...findingsForHits(kind, rel, kh));
+        for (const h of kh) {
+          const legs = proven.get(`${server}\u0000${h.tool}`) ?? new Set<Leg>();
+          if (kind.id === "path-traversal" && h.sink.startsWith("read:")) legs.add("private");
+          if (kind.id === "ssrf") (legs.add("untrusted"), legs.add("outbound"));
+          proven.set(`${server}\u0000${h.tool}`, legs);
+        }
+      }
+      continue;
+    }
     if (file.endsWith(".py")) {
-      if (/@\w+\.tool\b|FastMCP\(|@server\.call_tool/.test(code)) pythonToolFiles++;
+      let defs: ReturnType<typeof parsePythonDefs>;
+      try {
+        defs = parsePythonDefs(code);
+      } catch {
+        notAnalysed.push(rel);
+        continue;
+      }
+      const tools = defs.filter((d): d is PyTool => d.tool !== undefined);
+      if (tools.length === 0) {
+        // Low-level Python servers aren't followed yet: @server.call_tool()
+        // in SDK 1.x, Server(..., on_call_tool=fn) in 2.x.
+        if (/@\w+\.call_tool\b|\bon_call_tool\s*=/.test(code)) pythonUnfollowed++;
+        else if (isHandwrittenPythonServer(code)) pythonHandwritten.push(rel);
+        continue;
+      }
+      pythonToolFiles++;
+      const server = serverOf(rel);
+      for (const t of tools) {
+        if (t.description) findings.push(...descriptionFindings(t.tool, t.description, { file: rel, line: t.line }));
+        let flows: ReturnType<typeof findPythonSinks>;
+        try {
+          flows = findPythonSinks(t, defs, code);
+        } catch {
+          if (!notAnalysed.includes(rel)) notAnalysed.push(rel);
+          continue;
+        }
+        const legs = new Set<Leg>();
+        for (const kind of KINDS) {
+          const hits = flows.filter((f) => f.kind === kind.id).map((f) => f.hit);
+          findings.push(...findingsForHits(kind, rel, hits));
+          for (const h of hits) {
+            if (kind.id === "path-traversal" && h.sink.startsWith("read:")) legs.add("private");
+            if (kind.id === "ssrf") (legs.add("untrusted"), legs.add("outbound"));
+          }
+        }
+        const list = flowTools.get(server) ?? [];
+        list.push({ name: t.tool, description: t.description, location: { file: rel, line: t.line }, provenLegs: legs.size ? [...legs] : undefined });
+        flowTools.set(server, list);
+      }
       continue;
     }
     if (!HAS_TOOLS.test(code)) continue;
@@ -346,7 +443,7 @@ export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
     analysed++;
     const server = serverOf(rel);
     for (const kind of KINDS) {
-      const hits = findSinks(ctx, kind.matcher, load);
+      const hits = findSinks(ctx, kind.matcher, load, kind.id);
       findings.push(...findingsForHits(kind, rel, hits));
       // What the code proves a tool can do, for the toxic-flow check.
       for (const h of hits) {
@@ -356,8 +453,10 @@ export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
         proven.set(`${server}\u0000${h.tool}`, legs);
       }
     }
+    const effects = toolCodeEffects(ctx.ast);
     for (const m of findToolMeta(ctx.ast)) {
-      annotated.push({ name: m.name, description: m.description, annotations: m.annotations, location: { file: rel, line: m.line } });
+      annotated.push({ name: m.name, description: m.description, annotations: m.annotations, location: { file: rel, line: m.line }, codeEffect: effects.get(m.name) });
+      if (m.description) findings.push(...descriptionFindings(m.name, m.description, { file: rel, line: m.line }));
       const list = flowTools.get(server) ?? [];
       list.push({ name: m.name, description: m.description, location: { file: rel, line: m.line } });
       flowTools.set(server, list);
@@ -419,19 +518,36 @@ export async function checkToolFlows(repoPath: string): Promise<Finding[]> {
   findings.push(...checkToolAnnotations(annotated));
   findings.push(...checkToxicFlows(flowTools));
 
-  if (pythonToolFiles > 0) {
+  if (notAnalysed.length > 0) {
+    findings.push({
+      id: "toolflow.analysis-failed",
+      severity: "low",
+      title: `${notAnalysed.length} Python/Go tool file(s) couldn't be analysed`,
+      detail: `The line-based reader hit something it couldn't handle in: ${notAnalysed.slice(0, 8).join(", ")}${notAnalysed.length > 8 ? ", ..." : ""}. Those files were not checked for command injection, path traversal or SSRF, so this is not a clean result for them. Please report it.`,
+    });
+  }
+  if (pythonUnfollowed > 0) {
     findings.push({
       id: "toolflow.python-not-analysed",
       severity: "low",
-      title: `${pythonToolFiles} Python MCP tool file(s) were NOT analysed for injection`,
-      detail: "Tool-input flow analysis covers JavaScript/TypeScript only so far. Python tool handlers were not checked for command injection, path traversal or SSRF, so this is not a clean result for them.",
+      title: `${pythonUnfollowed} low-level Python MCP file(s) (@server.call_tool or on_call_tool=) were NOT analysed for injection`,
+      detail: "Python tools written with @mcp.tool() are followed; the low-level dispatcher style (@server.call_tool in SDK 1.x, on_call_tool= in 2.x) isn't yet. Its handlers were not checked for command injection, path traversal or SSRF, so this is not a clean result for them.",
+    });
+  }
+  if (pythonHandwritten.length > 0) {
+    findings.push({
+      id: "toolflow.python-not-analysed.handwritten",
+      severity: "low",
+      title: `${pythonHandwritten.length} hand-written Python MCP server file(s) (no SDK) were NOT analysed for injection`,
+      detail: `These answer tools/list and tools/call themselves: ${pythonHandwritten.slice(0, 8).join(", ")}${pythonHandwritten.length > 8 ? ", ..." : ""}. Their tool handlers were not checked for command injection, path traversal or SSRF, so this is not a clean result for them.`,
+      location: { file: pythonHandwritten[0] },
     });
   }
   findings.push({
     id: "toolflow.summary",
     severity: "info",
-    title: `Followed tool input in ${analysed} of ${toolFiles} JS/TS file(s) that define MCP tools`,
-    detail: `${findings.filter((f) => f.id.startsWith("toolflow.") && f.severity !== "info" && f.id !== "toolflow.python-not-analysed").length} risky flow(s) found.`,
+    title: `Followed tool input in ${analysed} of ${toolFiles} JS/TS file(s), ${pythonToolFiles} Python and ${goToolFiles} Go file(s) that define MCP tools`,
+    detail: `${findings.filter((f) => f.id.startsWith("toolflow.") && f.severity !== "info" && !f.id.startsWith("toolflow.python-not-analysed")).length} risky flow(s) found.${pythonToolFiles > 0 ? " Python is read line by line rather than fully parsed, so it can miss input passed in unusual ways." : ""}`,
   });
   return findings;
 }

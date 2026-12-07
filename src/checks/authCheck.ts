@@ -1,10 +1,15 @@
 import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { Finding } from "../types.js";
 import { walkRepo, walkLimitFindings } from "../fileWalk.js";
 import { toRelPosix } from "../relPath.js";
 import { lineOf } from "../lineOf.js";
+import { TEST_PATH as PY_TEST_PATH } from "../secretPatterns.js";
 import { analyseNetwork, worseBind, type NetInfo } from "./networkExposure.js";
+import { isHandwrittenPythonServer } from "../analysis/pythonTools.js";
+import { parseSource } from "../analysis/toolFlow.js";
+import { buildModuleScope, type ModuleScope } from "../analysis/moduleConsts.js";
 
 const SOURCE_EXTENSIONS = new Set([".ts", ".js", ".mjs", ".cjs", ".tsx", ".jsx", ".mts", ".cts"]);
 
@@ -12,7 +17,9 @@ const SOURCE_EXTENSIONS = new Set([".ts", ".js", ".mjs", ".cjs", ".tsx", ".jsx",
 // transport or web server. Merely mentioning a class name (a docs page, an
 // import map, a type re-export) is not an endpoint.
 const HTTP_TRANSPORT_PATTERNS = [
-  /new\s+(StreamableHTTPServerTransport|SSEServerTransport|WebStandardStreamableHTTPServerTransport)\s*\(/,
+  /new\s+(StreamableHTTPServerTransport|SSEServerTransport|WebStandardStreamableHTTPServerTransport|NodeStreamableHTTPServerTransport|PerRequestHTTPServerTransport)\s*\(/,
+  // SDK v2: a ready-made fetch handler for the MCP endpoint.
+  /\bcreateMcpHandler\s*\(/,
   /\bexpress\s*\(\s*\)/,
   /\b[Ff]astify\s*\(/,
   /\b(http|https|http2)\.createServer\s*\(/,
@@ -109,6 +116,22 @@ function neighbourhood(start: string, graph: Map<string, Set<string>>, depth: nu
   return seen;
 }
 
+async function handwrittenPythonServers(repoPath: string): Promise<{ rel: string; stdio: boolean }[]> {
+  const out: { rel: string; stdio: boolean }[] = [];
+  const walk = await walkRepo(repoPath, (name) => name.endsWith(".py"));
+  for (const file of walk.files) {
+    const rel = toRelPosix(repoPath, file);
+    if (PY_TEST_PATH.test(rel)) continue;
+    try {
+      const code = await readFile(file, "utf-8");
+      if (isHandwrittenPythonServer(code)) out.push({ rel, stdio: /\bsys\.stdin\b/.test(code) });
+    } catch {
+      /* unreadable */
+    }
+  }
+  return out;
+}
+
 /**
  * Heuristic, static check, done per HTTP endpoint file:
  *  - comments and test files are ignored
@@ -144,6 +167,24 @@ export async function checkAuth(repoPath: string): Promise<Finding[]> {
 
   const known = new Set(files.map((f) => path.resolve(f)));
   const info = new Map<string, FileInfo>();
+  // Imported modules, for hosts kept in a config file. Read once, on demand.
+  const scopes = new Map<string, ModuleScope | undefined>();
+  const loaderFor = (from: string): ModuleScope["load"] => (spec) => {
+    if (!spec.startsWith(".")) return undefined;
+    const target = resolveImport(from, spec, known);
+    if (!target) return undefined;
+    if (!scopes.has(target)) {
+      let scope: ModuleScope | undefined;
+      try {
+        const ast = parseSource(readFileSync(target, "utf-8"), target);
+        if (ast) scope = buildModuleScope(ast, loaderFor(target));
+      } catch {
+        /* unreadable: the host stays unresolved */
+      }
+      scopes.set(target, scope);
+    }
+    return scopes.get(target);
+  };
   for (const file of files) {
     let raw: string;
     try {
@@ -163,7 +204,7 @@ export async function checkAuth(repoPath: string): Promise<Finding[]> {
       rel: toRelPosix(repoPath, file),
       http: httpMatch !== undefined,
       httpLine: httpMatch ? lineOf(code, httpMatch.index) : undefined,
-      net: httpMatch || /\.listen\s*\(|cors\s*\(|Access-Control-Allow-Origin/i.test(code) ? analyseNetwork(raw, file, code) : undefined,
+      net: httpMatch || /\.listen\s*\(|cors\s*\(|Access-Control-Allow-Origin/i.test(code) ? analyseNetwork(raw, file, code, loaderFor(abs)) : undefined,
       stdio: STDIO_TRANSPORT_PATTERN.test(code),
       strongAuth: INBOUND_AUTH_PATTERNS.some((p) => p.test(code)),
       weakAuth: WEAK_AUTH_PATTERNS.some((p) => p.test(code)),
@@ -197,6 +238,20 @@ export async function checkAuth(repoPath: string): Promise<Finding[]> {
   }
 
   if (endpoints.length === 0) {
+    const py = await handwrittenPythonServers(repoPath);
+    if (py.length > 0) {
+      const stdio = py.every((p) => p.stdio);
+      findings.push({
+        id: "auth.python-handwritten",
+        severity: "info",
+        title: `Hand-written Python MCP server in ${py[0].rel}${stdio ? " (reads stdin)" : ""}: auth not analysed`,
+        detail: `${py.map((p) => p.rel).slice(0, 5).join(", ")} answer(s) the MCP protocol without an SDK. ${
+          stdio ? "It reads requests from stdin, where the trust boundary is who can start the process, but any network listener it also opens was not checked." : "How it receives requests, and whether it checks a credential, was not analysed."
+        } This is a scope gap, not a finding that the server is safe.`,
+        location: { file: py[0].rel },
+      });
+      return findings;
+    }
     findings.push({
       id: "auth.transport-unknown",
       severity: "info",
@@ -237,7 +292,7 @@ export async function checkAuth(repoPath: string): Promise<Finding[]> {
         severity: "high",
         confidence: "high",
         title: `HTTP endpoint ${fi.rel} listens on every network interface with no authentication`,
-        detail: `${bindFile}:${bindLine ?? "?"} starts the server without a loopback host (listen(port) with no host, or 0.0.0.0, means every interface in Node). Anyone on the same Wi-Fi or network, or the internet if the port is reachable, can call its tools. Bind to 127.0.0.1 for local use, or add authentication.`,
+        detail: `${bindFile}:${bindLine ?? "?"} starts the server without a loopback host (listen(port) with no host, 0.0.0.0 or ::, or a HOST setting that defaults to one of them, means every interface in Node). Anyone on the same Wi-Fi or network, or the internet if the port is reachable, can call its tools. Bind to 127.0.0.1 for local use, or add authentication.`,
         location: { file: bindFile, line: bindLine },
       });
     }
@@ -278,7 +333,9 @@ export async function checkAuth(repoPath: string): Promise<Finding[]> {
         id: `auth.http-auth-pattern-found${suffix}`,
         severity: "info",
         title: `Inbound auth code found for ${where}`,
-        detail: `Code that checks credentials on incoming requests was found in: ${list(authFiles)}. That doesn't guarantee it's applied to every route, so a manual look is still recommended.`,
+        detail: `Code that checks credentials on incoming requests was found in: ${list(authFiles)}. That doesn't guarantee it's applied to every route, so a manual look is still recommended.${
+          bind === "all" ? ` It listens on every network interface by default (${bindFile}:${bindLine ?? "?"}), so that check is all that protects it from others on the network. Bind to 127.0.0.1 if only this computer needs it.` : ""
+        }`,
         location: { file: fi.rel, line: fi.httpLine },
       });
     } else if (restrictFiles.length > 0) {

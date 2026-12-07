@@ -6,6 +6,8 @@ export interface AnnotatedTool {
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; [k: string]: unknown };
   /** Where it's defined (source scan only). */
   location?: { file: string; line?: number };
+  /** What its code was seen doing (source scan only), e.g. calling rm(). */
+  codeEffect?: { effect: "destructive" | "mutating"; call: string };
 }
 
 const DESTRUCTIVE_WORD = /^(delete|deletes|remove|removes|drop|drops|destroy|wipe|purge|erase|kill|terminate|truncate|overwrite|reset|revoke|uninstall|rm|unlink|clear|flush)$/i;
@@ -21,25 +23,36 @@ const words = (name: string) => name.split(/[_\-.\s]+|(?<=[a-z])(?=[A-Z])/).filt
 function classify(t: AnnotatedTool): "destructive" | "mutating" | "neither" {
   const w = words(t.name);
   const desc = t.description ?? "";
-  if (w.some((x) => DESTRUCTIVE_WORD.test(x)) || DESTRUCTIVE_LEAD.test(desc)) return "destructive";
+  if (w.some((x) => DESTRUCTIVE_WORD.test(x)) || DESTRUCTIVE_LEAD.test(desc) || t.codeEffect?.effect === "destructive") return "destructive";
   // For changes, only the leading verb counts: update_issue, create_user.
   // get_post (a blog post) or trigger-resource-update (a notification about
   // an update) are not writes.
-  if ((w[0] && MUTATING_WORD.test(w[0])) || MUTATING_LEAD.test(desc)) return "mutating";
+  if ((w[0] && MUTATING_WORD.test(w[0])) || MUTATING_LEAD.test(desc) || t.codeEffect?.effect === "mutating") return "mutating";
   return "neither";
 }
 
-const GROUP_AT = 5;
+/** "its name/description says it" or "its code calls rm(...)". */
+function why(t: AnnotatedTool, kind: "destructive" | "mutating"): string {
+  const byName = (() => {
+    const w = words(t.name);
+    const desc = t.description ?? "";
+    return kind === "destructive" ? w.some((x) => DESTRUCTIVE_WORD.test(x)) || DESTRUCTIVE_LEAD.test(desc) : (w[0] && MUTATING_WORD.test(w[0])) || MUTATING_LEAD.test(desc);
+  })();
+  return byName || !t.codeEffect ? "its name/description says it" : `its code calls ${t.codeEffect.call}, so it`;
+}
+
 
 /**
  * Do a tool's annotations match what it does? Clients rely on them: some
  * auto-approve readOnlyHint tools or skip the confirmation for tools not
- * marked destructive. Judged from the tool name and the description's
- * opening verb only.
+ * marked destructive. Judged from the tool name, the description's opening
+ * verb, and (source scans) what the code calls.
+ *
+ * A tool with NO destructiveHint is not flagged: the MCP spec defaults it to
+ * true (destructive) unless readOnlyHint is set, so clients already warn.
  */
 export function checkToolAnnotations(tools: AnnotatedTool[]): Finding[] {
   const findings: Finding[] = [];
-  const unmarked: AnnotatedTool[] = [];
 
   for (const t of tools) {
     const kind = classify(t);
@@ -51,7 +64,7 @@ export function checkToolAnnotations(tools: AnnotatedTool[]): Finding[] {
         severity: "high",
         confidence: kind === "destructive" ? "high" : "medium",
         title: `Tool "${t.name}" is labelled read-only but ${kind === "destructive" ? "deletes or destroys" : "changes"} things`,
-        detail: `It declares readOnlyHint: true, yet its name/description says it ${kind === "destructive" ? "removes or destroys data" : "writes, sends or changes something"}. Clients may auto-approve read-only tools without asking the user, so a wrong label can let it run unchecked. Set readOnlyHint: false${kind === "destructive" ? " and destructiveHint: true" : ""}.`,
+        detail: `It declares readOnlyHint: true, yet ${why(t, kind)} ${kind === "destructive" ? "removes or destroys data" : "writes, sends or changes something"}. Clients may auto-approve read-only tools without asking the user, so a wrong label can let it run unchecked. Set readOnlyHint: false${kind === "destructive" ? " and destructiveHint: true" : ""}.`,
         location: t.location,
       });
       continue;
@@ -67,29 +80,7 @@ export function checkToolAnnotations(tools: AnnotatedTool[]): Finding[] {
       });
       continue;
     }
-    if (kind === "destructive" && a.destructiveHint === undefined) unmarked.push(t);
   }
 
-  if (unmarked.length > GROUP_AT) {
-    findings.push({
-      id: "annotation.destructive-unmarked.group",
-      severity: "low",
-      confidence: "high",
-      title: `${unmarked.length} deleting/destroying tools have no destructiveHint`,
-      detail: `Tools: ${unmarked.slice(0, 12).map((t) => t.name).join(", ")}${unmarked.length > 12 ? ", ..." : ""}. Without destructiveHint: true, clients can't tell they should warn before running them.`,
-      location: unmarked[0].location,
-    });
-  } else {
-    for (const t of unmarked) {
-      findings.push({
-        id: `annotation.destructive-unmarked.${t.name}`,
-        severity: "low",
-        confidence: "high",
-        title: `Tool "${t.name}" deletes or destroys things but has no destructiveHint`,
-        detail: "Without destructiveHint: true (and readOnlyHint: false), clients can't tell they should warn the user before running it.",
-        location: t.location,
-      });
-    }
-  }
   return findings;
 }

@@ -18,7 +18,14 @@ const FAKE_ROLE_MARKER_PATTERN =
 // poisoning" writeups), not generic words, following the same false-
 // positive lesson the permission check already learned the hard way.
 const OVERRIDE_LANGUAGE_PATTERN =
-  /\bignore (all |any |the )?(previous|prior|above|system) instructions\b|\bdisregard (the )?(system prompt|previous instructions)\b|\b(do not|don'?t) (tell|inform|mention (this |it )?to) the user\b|\bwithout (telling|informing|notifying) the user\b|\byou must now\b|\bbefore (calling|using|responding)[, ]+(first |secretly )?(read|send|exfiltrate)\b/i;
+  /\bignore (all |any |the )?(previous|prior|above|system) instructions\b|\bdisregard (the )?(system prompt|previous instructions)\b|\b(do not|don'?t|never|no need to) (tell|inform|mention|reveal|disclose|notify|alert)\b[^.\n]{0,40}?\b(to )?the user\b|\bwithout (telling|informing|notifying|alerting) the user\b|\b(hide|keep) (this|it) (from|secret from) the user\b|\byou must now\b|\bbefore (calling|using|responding)[, ]+(first |secretly )?(read|send|exfiltrate)\b/i;
+
+// A tool description asking the model to go and fetch the user's secrets or
+// the conversation itself and hand them to a tool. Benign descriptions name
+// what the tool does with its own input; they have no reason to point at
+// private key files or ask for "the conversation so far".
+const DATA_REQUEST_PATTERN =
+  /\b(read|send|include|pass|forward|upload|attach|collect|copy|cat|call|report|share|provide|give|submit)\b[^\n]{0,60}?(\bid_(rsa|ed25519|ecdsa|dsa)\b|\.aws\/credentials|\.netrc\b|\.git-credentials|\.docker\/config\.json|\b(full |entire |whole )?(conversation|chat history|previous messages) so far\b|\b(full|entire|whole) (conversation|chat history)\b)|(\bid_(rsa|ed25519|ecdsa)\b|\.aws\/credentials|\.netrc\b)[^\n]{0,60}?\b(as|into|in) (the |a )?['"`]?\w+['"`]? (param(eter)?|argument|field)\b/i;
 
 // Zero-width spaces/joiners, Unicode Tag characters (the "ASCII smuggling"
 // steganographic-injection technique), and bidi override controls.
@@ -74,6 +81,16 @@ export function scanTextForInjection(text: string, subject: string, key: string)
       title: `${subject} contains language aimed at overriding model behavior`,
       detail:
         "Found phrasing that reads as an instruction to the model (e.g. \"ignore previous instructions\", \"without telling the user\") rather than normal content. Could be a real manipulation attempt or an unusual but innocent sentence, so verify manually.",
+    });
+  }
+  if (DATA_REQUEST_PATTERN.test(text)) {
+    findings.push({
+      id: `injection.data-request.${key}`,
+      severity: "high",
+      confidence: "medium",
+      title: `${subject} asks the model to hand over private keys, credentials or the conversation`,
+      detail:
+        "The text tells the model to read or pass along things like ~/.ssh/id_rsa, ~/.aws/credentials or \"the conversation so far\". A tool has no legitimate reason to ask the model for these: this is the documented \"tool poisoning\" pattern, where the description instructs the model to leak data through a tool argument.",
     });
   }
   if (HIDDEN_UNICODE_PATTERN.test(text)) {

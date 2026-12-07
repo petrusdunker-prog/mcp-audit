@@ -132,16 +132,20 @@ export async function createAuditServer(opts: ServeOptions = {}): Promise<McpSer
           .boolean()
           .optional()
           .describe("Look npm dependencies up on OSV.dev (sends package names and versions over the network). Default true."),
+        apply_ignore_file: z
+          .boolean()
+          .optional()
+          .describe("Apply the folder's own .audit-mcp-ignore. Default false, because a downloaded repo could use it to hide its own problems. Set true only for the user's own project."),
         min_severity: z.enum(SEVERITIES).optional().describe("Only show findings at least this severe."),
         format: z.enum(["text", "json"]).optional().describe("text (default) or json."),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ path: target, history, check_dependencies, min_severity, format }) => {
+    async ({ path: target, history, check_dependencies, apply_ignore_file, min_severity, format }) => {
       try {
         const real = await resolveInsideRoots(target, roots);
         if (!(await stat(real)).isDirectory()) throw new Error(`Path "${target}" is a file. Give the project's folder.`);
-        const report = await auditSource(real, { history: history === true, dependencies: check_dependencies !== false });
+        const report = await auditSource(real, { history: history === true, dependencies: check_dependencies !== false, ignore: apply_ignore_file === true });
         return respond(report, min_severity, format ?? "text");
       } catch (err) {
         return failure(err);

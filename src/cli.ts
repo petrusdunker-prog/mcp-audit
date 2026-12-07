@@ -7,7 +7,7 @@ import { auditProbe } from "./modes/probe.js";
 import { auditConfigs } from "./modes/configAudit.js";
 import { printReport, toJson } from "./report.js";
 import { toSarif } from "./sarif.js";
-import { hasFindingAtOrAbove } from "./severity.js";
+import { hasFindingAtOrAbove, failsGate } from "./severity.js";
 import { diffReports, printDrift, driftToJson } from "./drift.js";
 import type { AuditReport, Severity } from "./types.js";
 import { VERSION } from "./version.js";
@@ -20,7 +20,7 @@ const FORMATS = ["text", "json", "sarif"] as const;
 // build (an unknown severity used to match nothing, so CI always passed).
 const formatOption = () => new Option("--format <format>", "output format").choices(FORMATS).default("text");
 const failOnOption = () =>
-  new Option("--fail-on <severity>", "exit 1 if any finding is at least this severe").choices(SEVERITIES);
+  new Option("--fail-on <severity>", "exit 1 if any finding is at least this severe, or if the audit couldn't run").choices(SEVERITIES);
 
 async function assertDirectory(target: string): Promise<void> {
   let isDir = false;
@@ -50,7 +50,7 @@ function emitReport(report: AuditReport, opts: OutputOpts): void {
       printReport(report, { showIds: opts.showIds });
   }
 
-  if (opts.failOn && hasFindingAtOrAbove(report, opts.failOn)) {
+  if (opts.failOn && failsGate(report, opts.failOn)) {
     process.exitCode = 1;
   }
 }
@@ -92,7 +92,7 @@ async function readBaseline(file: string): Promise<AuditReport> {
 }
 
 /** Baseline mode: diff instead of reporting the full point-in-time state.
- *  --fail-on applies only to *new* findings — the baseline is, by
+ *  --fail-on applies only to new or worse findings — the baseline is, by
  *  definition, already-accepted state, not something to fail the job over
  *  every single run. */
 async function emitDrift(report: AuditReport, baselineFile: string, opts: OutputOpts): Promise<void> {
@@ -110,8 +110,9 @@ async function emitDrift(report: AuditReport, baselineFile: string, opts: Output
   }
 
   if (opts.failOn) {
-    const newOnly: AuditReport = { ...report, findings: drift.entries.filter((e) => e.status === "new").map((e) => e.finding) };
-    if (hasFindingAtOrAbove(newOnly, opts.failOn)) {
+    const newOnly: AuditReport = { ...report, findings: drift.entries.filter((e) => e.status !== "resolved").map((e) => e.finding) };
+    const couldNotRun = report.findings.some((f) => f.incomplete === true);
+    if (couldNotRun || hasFindingAtOrAbove(newOnly, opts.failOn)) {
       process.exitCode = 1;
     }
   }
@@ -135,11 +136,12 @@ program
   .option("--history", "also scan git history for keys deleted from the files but still in old commits")
   .option("--gitleaks", "also run gitleaks (if installed) over files and history, redacted")
   .option("--no-ignore", "don't apply .audit-mcp-ignore (show every finding)")
+  .option("--ignore-file <file>", "apply this ignore file instead of the scanned folder's (for code you don't trust)")
   .option("--show-ids", "print each finding's id (to copy into .audit-mcp-ignore)")
   .action(
     async (
       path: string,
-      opts: { format: string; failOn?: string; baseline?: string; writeBaseline?: string; history?: boolean; gitleaks?: boolean; ignore: boolean; showIds?: boolean }
+      opts: { format: string; failOn?: string; baseline?: string; writeBaseline?: string; history?: boolean; gitleaks?: boolean; ignore: boolean; ignoreFile?: string; showIds?: boolean }
     ) => {
       try {
         await assertDirectory(path);
@@ -148,7 +150,19 @@ program
         process.exitCode = 2;
         return;
       }
-      const report = await auditSource(path, { history: opts.history === true, gitleaks: opts.gitleaks === true, ignore: opts.ignore });
+      if (opts.ignoreFile && !opts.ignore) {
+        console.error("Use either --no-ignore or --ignore-file, not both.");
+        process.exitCode = 2;
+        return;
+      }
+      let report;
+      try {
+        report = await auditSource(path, { history: opts.history === true, gitleaks: opts.gitleaks === true, ignore: opts.ignore, ignoreFile: opts.ignoreFile });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 2;
+        return;
+      }
       const outputOpts = { format: opts.format as OutputOpts["format"], failOn: opts.failOn as Severity | undefined, showIds: opts.showIds === true };
 
       // Diff against the pre-existing baseline before possibly overwriting

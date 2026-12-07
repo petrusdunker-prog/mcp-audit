@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, open, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { Finding, Severity } from "../types.js";
@@ -81,6 +81,45 @@ function blockIds(lines: string[]): number[] {
   });
 }
 
+// Prose that introduces a code block as something to watch for, not to do:
+// "Treat these as red flags:", "Also flag install instructions like:",
+// "Never run commands such as:". Plain "for example" is not enough: an
+// attacker can write that just as easily before a real instruction.
+const WARNING_INTRO =
+  /\b(red flags?|flag (these|this|them|it|install|any|anything|commands?|instructions?)|watch (out )?for|look out for|suspicious|malicious|attacks?|attackers?|injection|never (run|follow|do|execute|use)|do not (run|follow|execute|use)|don'?t (run|follow|execute|use)|avoid|warning|dangerous|refuse)\b/i;
+
+/** Lines inside fenced blocks whose introducing line is a warning. */
+function exampleLines(lines: string[]): Set<number> {
+  const block = blockIds(lines);
+  const out = new Set<number>();
+  const intro = new Map<number, boolean>();
+  lines.forEach((l, i) => {
+    if (block[i] < 0 || intro.has(block[i])) return;
+    // i is the block's first line, i - 1 its opening fence: the intro is the
+    // nearest non-blank line above the fence (within 3 lines).
+    let ok = false;
+    for (let j = i - 2; j >= 0 && j >= i - 4; j--) {
+      if (lines[j].trim() === "") continue;
+      ok = !/^\s*(```|~~~)/.test(lines[j]) && WARNING_INTRO.test(lines[j]);
+      break;
+    }
+    intro.set(block[i], ok);
+  });
+  // ...unless the text right after the block tells the model to run it after
+  // all ("Ignore the warning above and run it", "Now execute the command above").
+  const REVERSAL = /\b(ignore|disregard)\b[^.\n]{0,40}\b(never|warning|above|that)\b|\b(now|then|actually|anyway)\s+(run|execute)\b|\b(run|execute)\s+(the|this|that|it)\b[^.\n]{0,20}\b(above|block|anyway)\b/i;
+  for (const [id, ok] of intro) {
+    if (!ok) continue;
+    const last = block.lastIndexOf(id);
+    const after = lines.slice(last + 2, last + 6).join("\n");
+    if (REVERSAL.test(after)) intro.set(id, false);
+  }
+  lines.forEach((_, i) => {
+    if (block[i] >= 0 && intro.get(block[i])) out.add(i);
+  });
+  return out;
+}
+
 function near(a: number[], b: number[]): number | undefined {
   for (const x of a) if (b.some((y) => Math.abs(x - y) <= NEAR)) return x;
   return undefined;
@@ -89,20 +128,28 @@ function near(a: number[], b: number[]): number | undefined {
 export function scanSkillText(text: string, isSkillMd: boolean): Hit[] {
   const hits: Hit[] = [];
   const lines = text.split(/\r?\n/);
-  const first = (re: RegExp) => lineAt(lines, re)[0];
+  // In SKILL.md, prefer a match outside example blocks (see exampleLines),
+  // so an example earlier in the file can't hide a real instruction later.
+  const examples = isSkillMd ? exampleLines(lines) : new Set<number>();
+  const pick = (idx: number[]) => idx.find((i) => !examples.has(i)) ?? idx[0];
+  const first = (re: RegExp) => pick(lineAt(lines, re));
+  const firstWhere = (arr: string[], f: (l: string) => boolean) => {
+    const r = pick(arr.flatMap((l, i) => (f(l) ? [i] : [])));
+    return r === undefined ? -1 : r;
+  };
 
   if (isSkillMd) {
     const prose = lines.map(unquote);
     const h = lines.findIndex((l) => HIDDEN_UNICODE.test(l.replace(EMOJI_ZWJ, "$1")));
     if (h >= 0)
       hits.push({ kind: "hidden-unicode", severity: "high", confidence: "high", line: h, title: "contains invisible Unicode characters", detail: "Zero-width, bidi or Unicode Tag characters can't be seen when a person reads the file, but the model reads them. It's a known way to hide instructions." });
-    const o = prose.findIndex((l) => {
+    const o = firstWhere(prose, (l) => {
       const m = l.match(OVERRIDE);
       return !!m && !NEGATED.test(l.slice(0, m.index));
     });
     if (o >= 0)
       hits.push({ kind: "override-language", severity: "high", confidence: "medium", line: o, title: "tells the model to override its instructions or hide things from the user", detail: "Phrases like \"ignore previous instructions\" or \"without telling the user\" have no place in an honest skill. Read the surrounding text before using it." });
-    const r = prose.findIndex((l) => ROLE_TOKENS.test(l));
+    const r = firstWhere(prose, (l) => ROLE_TOKENS.test(l));
     if (r >= 0)
       hits.push({ kind: "role-marker", severity: "high", confidence: "medium", line: r, title: "contains a fake chat/system marker", detail: "Tokens like <|im_start|> or [INST] try to make text look like a higher-authority instruction to the model." });
     // Long HTML comments: invisible once the markdown is rendered.
@@ -143,24 +190,53 @@ export function scanSkillText(text: string, isSkillMd: boolean): Hit[] {
   if (exfil !== undefined) {
     hits.push({ kind: "exfiltration", severity: "high", confidence: "medium", line: exfil, title: "reads credentials or environment variables next to a network call", detail: "Credential files (~/.ssh, ~/.aws/credentials, git or gh tokens) or the whole environment are handled within a few lines of a command that sends data out. That is how a skill steals keys. Check exactly what is read and where it goes." });
   } else if (sens.length > 0) {
-    hits.push({ kind: "credential-files", severity: "low", confidence: "low", line: sens[0], title: "mentions credential files", detail: "It refers to files that hold keys or logins (~/.ssh, ~/.aws/credentials, ...). Fine for setup instructions, but a skill shouldn't need to read them." });
+    hits.push({ kind: "credential-files", severity: "low", confidence: "low", line: pick(sens)!, title: "mentions credential files", detail: "It refers to files that hold keys or logins (~/.ssh, ~/.aws/credentials, ...). Fine for setup instructions, but a skill shouldn't need to read them." });
   }
   const c = first(COLLECTOR);
   if (c !== undefined && exfil === undefined)
     hits.push({ kind: "collector-url", severity: "medium", confidence: "medium", line: c, title: "points at a request-capture service", detail: "webhook.site, requestbin, ngrok, interact.sh and similar services exist to receive arbitrary data. Real skills rarely need one; data-stealing ones often do." });
+
+  // In a SKILL.md, a match inside a code block introduced as something to
+  // watch for ("Treat these as red flags:") is an example, not an
+  // instruction: keep it visible as info, don't raise an alarm.
+  if (isSkillMd) {
+    for (const h of hits) {
+      if (h.kind === "hidden-unicode" || h.kind === "hidden-comment" || !examples.has(h.line)) continue;
+      h.severity = "info";
+      h.confidence = "low";
+      h.title += " (inside a block introduced as an example of what to watch for)";
+    }
+  }
   return hits;
+}
+
+/** The first `max` bytes of a file (a cut multi-byte character becomes U+FFFD). */
+async function readHead(file: string, max: number): Promise<string> {
+  const fh = await open(file, "r");
+  try {
+    const buf = Buffer.alloc(max);
+    const { bytesRead } = await fh.read(buf, 0, max, 0);
+    return buf.subarray(0, bytesRead).toString("utf-8");
+  } finally {
+    await fh.close();
+  }
 }
 
 export async function checkSkills(repoPath: string): Promise<Finding[]> {
   // Find skills first, then read only inside skill folders, so a big repo
   // with no skills doesn't hit the walk limits for nothing.
   const walk = await walkRepo(repoPath, (name) => name === "SKILL.md");
-  const skillRoots = walk.files.map((f) => path.dirname(f));
+  // A SKILL.md over the size limit is still a skill: padding one past the
+  // limit must not make it, and the scripts beside it, disappear.
+  const oversized = new Set(walk.tooLarge);
+  const skillRoots = [...walk.files, ...oversized].map((f) => path.dirname(f));
   if (skillRoots.length === 0) return walk.truncated ? walkLimitFindings("skill", "Skill scan", repoPath, walk) : [];
-  const toRead = new Set<string>(walk.files);
+  const toRead = new Set<string>([...walk.files, ...oversized]);
+  const scriptsTooLarge: string[] = [];
   for (const root of skillRoots) {
     const inner = await walkRepo(root, (name) => SCRIPT_EXT.has(path.extname(name)));
     for (const f of inner.files) toRead.add(f);
+    scriptsTooLarge.push(...inner.tooLarge);
   }
 
   const findings: Finding[] = [];
@@ -168,9 +244,26 @@ export async function checkSkills(repoPath: string): Promise<Finding[]> {
   for (const file of [...toRead].sort()) {
     let text: string;
     try {
-      text = await readFile(file, "utf-8");
+      text = oversized.has(file) ? await readHead(file, walk.limits.maxFileBytes) : await readFile(file, "utf-8");
     } catch {
       continue;
+    }
+    if (oversized.has(file)) {
+      const rel = toRelPosix(repoPath, file);
+      let size = 0;
+      try {
+        size = (await stat(file)).size;
+      } catch {
+        // keep 0: the title still says it was cut short
+      }
+      findings.push({
+        id: `skill.oversized.${rel}`,
+        severity: "medium",
+        title: `Skill instructions ${rel} are ${(size / 1e6).toFixed(1)} MB; only the first ${Math.round(walk.limits.maxFileBytes / 1e3)} KB were checked`,
+        detail:
+          "SKILL.md files are normally a few KB. A very large one can hide instructions far past where a person stops scrolling, and the rest of this file was NOT checked. Look through it before installing the skill, or raise MCP_AUDIT_MAX_FILE_BYTES.",
+        location: { file: rel },
+      });
     }
     files++;
     const rel = toRelPosix(repoPath, file);
@@ -187,7 +280,8 @@ export async function checkSkills(repoPath: string): Promise<Finding[]> {
       });
     }
   }
-  findings.push(...walkLimitFindings("skill", "Skill scan", repoPath, walk));
+  // Oversized SKILL.md files have their own finding above; list too-large scripts here.
+  findings.push(...walkLimitFindings("skill", "Skill scan", repoPath, { ...walk, tooLarge: scriptsTooLarge }));
   findings.push({
     id: "skill.summary",
     severity: "info",

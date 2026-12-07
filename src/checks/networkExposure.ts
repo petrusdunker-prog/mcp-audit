@@ -1,4 +1,5 @@
 import { parseSource, walk, calleeName, type Node } from "../analysis/toolFlow.js";
+import { buildModuleScope, resolveConst, type ModuleScope } from "../analysis/moduleConsts.js";
 
 export type Bind = "all" | "configurable" | "specific" | "loopback" | "unknown";
 
@@ -28,30 +29,36 @@ function classifyHost(v: string): Bind {
   return "specific";
 }
 
-function hostFromExpr(e: Node | undefined): Bind | undefined {
+function hostFromExpr(e: Node | undefined, scope: ModuleScope, depth = 0): Bind | undefined {
   if (!e) return undefined;
   if (e.type === "StringLiteral") return classifyHost(e.value);
   if (e.type === "TemplateLiteral" && e.expressions.length === 0) return classifyHost(e.quasis.map((q: Node) => q.value.cooked).join(""));
   if (e.type === "ArrowFunctionExpression" || e.type === "FunctionExpression") return undefined;
   if (e.type === "LogicalExpression") {
-    // process.env.HOST || "127.0.0.1": configurable, with that default.
+    // process.env.HOST || "127.0.0.1": configurable. But when the default is
+    // every interface, that's what people who set nothing get.
+    if (e.operator !== "&&" && hostFromExpr(e.right, scope, depth + 1) === "all") return "all";
     return "configurable";
   }
+  // HOST or config.host: follow the constant, also into an imported file.
+  const r = depth < 5 ? resolveConst(e, scope) : undefined;
+  if (r) return hostFromExpr(r.node, r.scope, depth + 1);
   return "configurable";
 }
 
 const REBINDING = /enableDnsRebindingProtection\s*:\s*true|allowedHosts|allowedOrigins|localhostHostValidation|hostHeaderValidation|localhostOriginValidation|validateOrigin|validateHost|req(uest)?\.headers?(\.|\[\s*['"])(host|origin)\b|headers\.get\(\s*['"](host|origin)['"]/i;
 const ORIGIN_CHECK = /localhostOriginValidation|validateOrigin|allowedOrigins|req(uest)?\.headers?(\.|\[\s*['"])origin\b|headers\.get\(\s*['"]origin['"]/i;
-const MCP_TRANSPORT = /new\s+(StreamableHTTPServerTransport|SSEServerTransport|WebStandardStreamableHTTPServerTransport)\b|\bMcpAgent\b|createMcpHandler|mcpHandler\s*\(/;
+const MCP_TRANSPORT = /new\s+(StreamableHTTPServerTransport|SSEServerTransport|WebStandardStreamableHTTPServerTransport|NodeStreamableHTTPServerTransport|PerRequestHTTPServerTransport)\b|\bMcpAgent\b|createMcpHandler|mcpHandler\s*\(/;
 
 /** Where a file's HTTP server listens, and whether it guards against DNS
  *  rebinding and cross-origin reads. */
 /** `stripped` is the same code with comments removed, used for the
  *  pattern checks so a "// TODO: allowedHosts" comment doesn't count. */
-export function analyseNetwork(code: string, file: string, stripped: string = code): NetInfo {
+export function analyseNetwork(code: string, file: string, stripped: string = code, load: ModuleScope["load"] = () => undefined): NetInfo {
   const info: NetInfo = { bind: "unknown", rebindingProtection: REBINDING.test(stripped), originProtection: ORIGIN_CHECK.test(stripped), corsAnyOrigin: false, mcpTransport: MCP_TRANSPORT.test(stripped) };
   const ast = parseSource(code, file);
   if (!ast) return info;
+  const scope = buildModuleScope(ast, load);
   const usesServe = /@hono\/node-server|Bun\.serve/.test(code);
   // A bare listen(port) next to an explicit loopback listen in the same file
   // is usually a wrapper around it: listen: (p) => server.listen(p, "127.0.0.1").
@@ -74,12 +81,12 @@ export function analyseNetwork(code: string, file: string, stripped: string = co
       const a0 = args[0];
       if (a0?.type === "ObjectExpression") {
         const hostProp = (a0.properties ?? []).find((p: Node) => p.key?.name === "host" || p.key?.name === "hostname");
-        setBind(hostProp ? hostFromExpr(hostProp.value) ?? "all" : "all");
+        setBind(hostProp ? hostFromExpr(hostProp.value, scope) ?? "all" : "all");
       } else if (a0?.type === "StringLiteral" && !/^\d+$/.test(a0.value)) {
         setBind(classifyHost(a0.value)); // listen("/tmp/x.sock")
       } else {
         // listen(port) / listen(port, cb): Node binds every interface.
-        const b = hostFromExpr(args[1]);
+        const b = hostFromExpr(args[1], scope);
         if (b === undefined) bareBind ??= { line };
         else {
           if (b === "loopback") explicitLoopback = true;
@@ -89,7 +96,7 @@ export function analyseNetwork(code: string, file: string, stripped: string = co
     }
     if (usesServe && name === "serve" && args[0]?.type === "ObjectExpression") {
       const hostProp = (args[0].properties ?? []).find((p: Node) => p.key?.name === "hostname" || p.key?.name === "host");
-      setBind(hostProp ? hostFromExpr(hostProp.value) ?? "all" : "all");
+      setBind(hostProp ? hostFromExpr(hostProp.value, scope) ?? "all" : "all");
     }
     if (name === "cors") {
       const opt = args[0];

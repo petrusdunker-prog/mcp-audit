@@ -63,6 +63,11 @@ const GENERIC_ASSIGNMENT_PATTERN =
 const PLACEHOLDER_PATTERN =
   /^(your|my|xxx+|placeholder|change[_-]?me|example|dummy|test|fake|insert|replace|\.\.\.|null|undefined)/i;
 
+// "...?token=" + encodeURIComponent(t) + "...": the quote after token= CLOSES
+// a string, so the "value" is the code between two strings. A real key that
+// starts with "+" doesn't go on as an expression and end on an operator.
+const JOINED_CODE = /^\s*\+\s+[\w$(\["'`]|^\s*\+[A-Za-z_$][\w$.]*\(/;
+
 /** Files the secret scan reads (by name). */
 export function isSecretScanFile(name: string): boolean {
   const base = path.basename(name);
@@ -112,6 +117,12 @@ export function scanTextForSecrets(content: string, rel: string): { findings: Fi
   while ((match = genericRegex.exec(content))) {
     const value = match[2];
     if (PLACEHOLDER_PATTERN.test(value)) continue;
+    if (JOINED_CODE.test(value) && /[+,;:?([{)&|>]\s*$/.test(value) && /=["'`]$/.test(match[0].slice(0, match[0].length - value.length - 1))) {
+      // Resume at the string that opens next: it may hold a real assignment.
+      genericRegex.lastIndex = match.index + match[0].length - 1;
+      continue;
+    }
+    const inTest = TEST_PATH.test(rel);
     genericHits++;
     // Identity is the matched keyword+value, not the character offset —
     // an unrelated edit earlier in the file shifts every later offset,
@@ -121,8 +132,8 @@ export function scanTextForSecrets(content: string, rel: string): { findings: Fi
     const matchHash = createHash("sha1").update(`${match[1]}:${value}`).digest("hex").slice(0, 10);
     findings.push({
       id: `secret.generic.${rel}.${matchHash}`,
-      severity: "medium",
-      title: `Possible hardcoded credential in ${rel}`,
+      severity: inTest ? "low" : "medium",
+      title: `Possible hardcoded credential in ${rel}${inTest ? " (test file, likely a fake)" : ""}`,
       detail: `Found a string literal assigned to a credential-sounding name: ${match[1]} = "${maskSecret(value)}". Could be real, or a test/example value — this heuristic can't tell the difference, verify manually.`,
       location: { file: rel, line: lineOf(content, match.index) },
     });
@@ -167,5 +178,31 @@ export async function checkSecrets(repoPath: string): Promise<Finding[]> {
     detail: `${knownHits} known-format match(es), ${genericHits} generic suspicious-assignment match(es).`,
   });
 
-  return findings;
+  return groupTestFileGuesses(findings);
+}
+
+/** Below this many, test-file guesses are listed one by one. */
+const GROUP_AT = 3;
+
+/**
+ * Generic guesses in test files are nearly always fake values, and a repo
+ * with a test suite can have dozens (26 in one real server). Listed one by
+ * one they bury everything else, so from GROUP_AT on they become one LOW
+ * finding that still names every spot. Known-format keys are never grouped.
+ */
+export function groupTestFileGuesses(findings: Finding[]): Finding[] {
+  const guesses = findings.filter((f) => f.id.startsWith("secret.generic.") && f.severity === "low");
+  if (guesses.length < GROUP_AT) return findings;
+  const spots = guesses.map((f) => `${f.location?.file}:${f.location?.line ?? "?"}`);
+  const files = new Set(guesses.map((f) => f.location?.file));
+  return [
+    ...findings.filter((f) => !guesses.includes(f)),
+    {
+      id: "secret.generic.test-files",
+      severity: "low",
+      title: `${guesses.length} possible credentials in ${files.size} test file(s), likely fake test values`,
+      detail: `A credential-sounding name is given a literal string at: ${spots.slice(0, 15).join(", ")}${spots.length > 15 ? `, and ${spots.length - 15} more` : ""}. In test files these are almost always made-up values; check any that look real. To accept them, add "secret.generic.test-files : <reason>" to .audit-mcp-ignore.`,
+      location: guesses[0].location,
+    },
+  ];
 }

@@ -111,6 +111,41 @@ function scanLock(text: string, file: string): Finding[] {
   return out;
 }
 
+// npm runs these on every machine that installs the package, before anyone
+// has looked at it. ("prepare" only runs for git installs and local dev.)
+const INSTALL_HOOKS = ["preinstall", "install", "postinstall"] as const;
+// Fetching or decoding something at install time: the script can change
+// after review, or hide what it runs.
+const FETCHES = /\b(curl|wget|Invoke-WebRequest|iwr|Invoke-Expression|iex)\b|https?:\/\/|\bbase64\b|\beval\s*\(|\|\s*(ba|z)?sh\b/i;
+const FIXTURE_PATH = /(^|\/)(test|tests|__tests__|fixtures?|__fixtures__|examples?)\//i;
+
+function installScriptFindings(pkg: Record<string, unknown>, text: string, file: string): Finding[] {
+  if (pkg.private === true || FIXTURE_PATH.test(file)) return [];
+  const scripts = pkg.scripts as Record<string, unknown> | undefined;
+  const out: Finding[] = [];
+  for (const hook of INSTALL_HOOKS) {
+    const cmd = scripts?.[hook];
+    if (typeof cmd !== "string" || !cmd.trim()) continue;
+    const fetches = FETCHES.test(cmd);
+    const shown = cmd.length > 200 ? cmd.slice(0, 200) + "..." : cmd;
+    out.push({
+      id: `registry.install-script.${file}.${hook}`,
+      severity: fetches ? "medium" : "low",
+      confidence: "high",
+      title: fetches
+        ? `${file} runs a "${hook}" script that downloads or decodes something at install time`
+        : `${file} runs a "${hook}" script on every install`,
+      detail: `npm runs \`${shown}\` on the machine of everyone who installs this package, before they've looked at it. ${
+        fetches
+          ? "It fetches from the network or decodes content, so what runs can differ from what's in the repo."
+          : "Most are harmless (building a native module, a setup message), but read what it does."
+      } Installing with --ignore-scripts skips it.`,
+      location: { file, line: lineOf(text, Math.max(0, text.indexOf(`"${hook}"`))) },
+    });
+  }
+  return out;
+}
+
 function scanPackageJson(text: string, file: string): Finding[] {
   let pkg: Record<string, unknown>;
   try {
@@ -118,6 +153,7 @@ function scanPackageJson(text: string, file: string): Finding[] {
   } catch {
     return [];
   }
+  const hooks = installScriptFindings(pkg, text, file);
   const risky: string[] = [];
   for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
     const deps = pkg[field] as Record<string, string> | undefined;
@@ -126,8 +162,9 @@ function scanPackageJson(text: string, file: string): Finding[] {
       if (/^(git\+|git:|github:|gitlab:|bitbucket:|https?:\/\/)/.test(spec) || /^[\w.-]+\/[\w.-]+(#.*)?$/.test(spec)) risky.push(`${name} (${spec.replace(/#.*/, "#...")})`);
     }
   }
-  if (risky.length === 0) return [];
+  if (risky.length === 0) return hooks;
   return [
+    ...hooks,
     {
       id: `registry.url-dependency.${file}`,
       severity: "medium",

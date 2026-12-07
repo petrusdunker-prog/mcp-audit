@@ -34,6 +34,29 @@ test("toolflow/command: the fixed versions raise nothing critical/high; the allo
   assert.equal(fs.length, 1, fs.map((f) => f.title).join(" | "));
 });
 
+test("toolflow/low-level Server: destructured request.params and dispatch tables are followed; the tool name is not input", async () => {
+  const all = await checkToolFlows(fx("toolflow-lowlevel"));
+  const cmd = flows(all);
+  const titles = cmd.map((f) => f.title);
+  assert.ok(titles.some((t) => t.includes('"(CallTool handler)"') && t.includes("execSync")), `renamed arguments + cast: ${titles.join(" | ")}`);
+  assert.ok(titles.some((t) => t.includes('"deploy_env"')), `dispatch table entry named by its key: ${titles.join(" | ")}`);
+  assert.ok(!titles.some((t) => t.includes('"uptime"')), "a table entry with no input sink is clean");
+  // Only one execSync in handler 1 carries input: the grep, not the logger.
+  const lines = cmd.filter((f) => f.title.includes('"(CallTool handler)"')).map((f) => f.location.line);
+  assert.deepEqual(lines, [18], `only the grep line: ${lines}`);
+  const fsFlows = all.filter((f) => f.id.startsWith("toolflow.path-traversal."));
+  assert.ok(fsFlows.some((f) => f.location.line === 30), `params -> arguments in two steps: ${fsFlows.map((f) => f.location.line)}`);
+});
+
+test("toolflow/cleaning: lookup tables, clean helpers, encoded URLs, single-quote escapes and fixed programs; their look-alikes still flagged", async () => {
+  const cmd = flows(await checkToolFlows(fx("toolflow-cleaning")));
+  const tools = [...new Set(cmd.map((f) => f.title.match(/Tool "([^"]+)"/)[1]))].sort();
+  assert.deepEqual(tools, ["apply_theme_loose", "open_link", "play", "say"], cmd.map((f) => f.title).join(" | "));
+  const play = cmd.filter((f) => f.title.includes('"play"'));
+  assert.equal(play.length, 1, `play: only the shell string, not execFile(p.cmd): ${play.map((f) => f.title).join(" | ")}`);
+  assert.match(play[0].title, /exec\(/);
+});
+
 test("toolflow/command: constant tool names, wrapped handlers and imported helpers (2 hops) are followed", async () => {
   const fs = flows(await checkToolFlows(fx("toolflow-crossfile")));
   const byFile = Object.fromEntries(fs.map((f) => [f.location.file, f]));

@@ -483,3 +483,63 @@ hosts or git (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`), git/URL depen
   first rated high. That is the exact setup behind the 2022 "torchtriton" attack, but it's very
   common and the index is legitimate, so well-known public indexes are now medium, with that history
   in the explanation.
+
+## Phase 13.6: gaps found by mcp-security-bench (2026-12-01)
+
+[mcp-security-bench](https://github.com/petrusdunker-prog/mcp-security-bench) (31 known-answer
+cases: 22 vulnerable, 9 safe look-alikes) scored v0.5.0 at **19 found / 9 missed / 6 false alarms
+(68% recall, 76% precision)**. Every miss and false alarm was read by hand; all were real gaps.
+
+- **Added:** tool input destructured out of `request.params` and dispatch tables (low-level
+  `Server`); Python `@mcp.tool` flow analysis; Go flow analysis (mark3labs/mcp-go and the official
+  go-sdk); prompt-injection checks on descriptions read from source (JS/TS, low-level `ListTools`
+  arrays, Python docstrings, Go `WithDescription`) plus a new data-request check; annotations judged
+  by what the code calls.
+- **Fewer false alarms:** literal lookup tables, helpers whose returns never carry their input,
+  encoded-URL builders with a fixed base, single-quote escapes (shell only), fixed programs in a list,
+  strict gates (`resolve` + `startsWith(root + sep)`, exact hostname allowlists) that throw, and
+  validator-named helpers in Python/Go. The "no destructiveHint" note is gone: the spec defaults it to
+  true. Code blocks introduced as red flags in a SKILL.md are now info.
+- **Adversarial review (Codex):** 11 ways the new "safe" rules could hide real bugs (quote escaping
+  laundering paths, unlinked guards, conditional exits, mutation after a check, deny-lists, own
+  `quote()` helpers, ...). Each now has a test (`clearing-bypasses.test.mjs`).
+- **Fixtures:** every fix was written against separate fixtures in different styles, not the
+  benchmark's cases. After the fixes: **27 / 1 / 0 (96% recall, 100% precision)**; the remaining miss
+  is an obfuscated `child_process` load. This number is partly tuned (see the benchmark README).
+- **Real world, 69 servers (old vs new, every new finding read):** 18 official/archived servers,
+  35 community low-level servers, 15 Python/Go servers.
+  - About 20 new true findings in community servers: shell injection through
+    `const { name, arguments: args } = request.params` in 5 servers, path control and archive-entry
+    names reaching writes in one (`..\` survives a `/` replacement on Windows), plus toxic flows on
+    the archived official GitHub and Slack servers, github-mcp-server and mcp-atlassian (the GitHub
+    one is the published issue-injection exploit). Names of affected community servers are withheld
+    until their maintainers have been told.
+  - False alarms found on the way and fixed: lookup-table results, PowerShell `''` escaping, a fixed
+    program list, a URL built with `searchParams` (5 in two servers); `str.replace` read as
+    `Path.replace` and a temp-file path from a helper (blender-mcp); 24 path findings behind a
+    validator in another file (mcp-filesystem-server, Go); a fixed-host URL in a variable (fastmcp).
+  - A crash in the Python reader on one fastmcp file took the whole scan down. Fixed, and a reader
+    failure on one file is now a "couldn't be analysed" note instead of a crash.
+  - Left as is: the official git server reads `<repo>/.git/MERGE_HEAD` with the repo from input
+    (true, low value; the repo is checked against `allowed_repository` elsewhere).
+
+## Phase 13.7 (2026-12-03): gaps found by scanning two multi-AI hubs
+
+- **Why:** a manual read of two agent-coordination servers found risks the scan missed, under 33
+  generic credential warnings.
+- **Fixed:** HOST constants are followed, also into imported files and `env || "::"` defaults;
+  hand-written Python servers are recognised and reported as not analysed; new `agent.*` findings
+  for AI agents started with approvals off and for installers that pre-approve commands or add hooks;
+  credential noise (code between joined strings dropped, test files lowered to LOW).
+- **Those two servers:** medium findings 22 -> 2 and 11 -> 1. These were the tuning cases.
+- **12 other repos, old vs new:** 2 new findings, both in one server that starts Claude with approvals
+  off (its README says so). No finding disappeared; 61 test-file credential warnings went to LOW.
+- **Benchmark:** unchanged at 27 / 1 / 0 (96% recall, 100% precision). It has no cases for `agent.*` yet.
+- **Known misses:** the same flags in Go, Rust or JSON profiles (one of the 12 does this in JSON).
+- **Adversarial review (Codex, 8 findings, each reproduced first):** fixed deny-list names hiding flags
+  that are really used, settings written as one object, HOST hidden by the same name in an unrelated
+  function, client handler tables read as servers, and passphrases lowered as "sentences" (rule
+  removed). One example didn't reproduce as written, but a close variant did and is fixed.
+- **Scan stall:** a large one-line file of repeated flags kept the new check busy for over 4 minutes.
+  Now about 30 ms for 900 KB, with a test. Matches per file are capped (2,000 read, 50 reported).
+- **After the fixes:** 241 tests; benchmark and the 12-repo comparison unchanged.

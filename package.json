@@ -1,6 +1,6 @@
 {
   "name": "@petrusdunker/audit-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Security auditor for MCP (Model Context Protocol) servers — static source scans, live tool-list introspection, drift detection, and dynamic probing.",
   "type": "module",
   "bin": {

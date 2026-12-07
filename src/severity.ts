@@ -23,3 +23,9 @@ export function worseSeverity(a: Severity, b: Severity): Severity {
 export function hasFindingAtOrAbove(report: AuditReport, threshold: Severity): boolean {
   return report.findings.some((f) => severityRank(f.severity) <= severityRank(threshold));
 }
+
+/** Whether a --fail-on gate should fail: a finding at or above the
+ *  threshold, or an audit that could not run at all. */
+export function failsGate(report: AuditReport, threshold: Severity): boolean {
+  return hasFindingAtOrAbove(report, threshold) || report.findings.some((f) => f.incomplete === true);
+}

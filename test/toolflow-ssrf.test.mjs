@@ -16,11 +16,9 @@ test("toolflow/ssrf: fetch, axios (call + object form) and https.get with an inp
   assert.match(fs[0].detail, /169\.254\.169\.254/);
 });
 
-test("toolflow/ssrf: a fixed host is fine; a hostname allowlist on the parsed URL lowers it", async () => {
+test("toolflow/ssrf: a fixed host is fine; an exact hostname allowlist that throws clears it", async () => {
   const fs = flows(await checkToolFlows(fx("toolflow-ssrf-fixed")));
-  assert.deepEqual(fs.map(tool), ["fetch_allowed"]);
-  assert.equal(fs[0].confidence, "low");
-  assert.equal(fs[0].severity, "medium");
+  assert.deepEqual(fs.map(tool), []);
 });
 
 test("toolflow/ssrf: a base URL from code (template, concatenation, via a variable) fixes the host", async () => {

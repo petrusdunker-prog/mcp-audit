@@ -75,3 +75,52 @@ test("net: CORS * behind an Origin check (like the SDK's localhostOriginValidati
   const fs = await checkAuth(await repo("cors-origin", HEAD + "app.use(localhostOriginValidation());\napp.use(cors({ origin: true }));\n" + ROUTE + 'app.listen(3000, "127.0.0.1");\n'));
   assert.ok(!ids(fs).includes("medium:net.cors-any-origin"));
 });
+
+// Found on a real server: HOST = process.env.HOST || '::' in config.js,
+// imported by the file that listens.
+async function repoWithConfig(name, config, server) {
+  const d = await repo(name, server);
+  await writeFile(path.join(d, "config.ts"), config);
+  return d;
+}
+const CHECKED = HEAD + "app.use(localhostOriginValidation());\n" + ROUTE;
+
+test("net: a HOST setting that defaults to every interface is 'all', in the same file or imported", async () => {
+  for (const [n, host] of [["v4", "0.0.0.0"], ["v6", "::"]]) {
+    assert.deepEqual(ids(await checkAuth(await repo("default-" + n, CHECKED + `const HOST = process.env.HOST ?? "${host}";\napp.listen(3000, HOST);\n`))), ["high:net.all-interfaces"], n);
+    const imported = await repoWithConfig("imported-" + n, `export const HOST = process.env.HOST || "${host}";\n`, 'import { HOST as H } from "./config.js";\n' + CHECKED + "app.listen(3000, H, () => {});\n");
+    assert.deepEqual(ids(await checkAuth(imported)), ["high:net.all-interfaces"], n);
+  }
+  const ns = await repoWithConfig("imported-ns", 'export const HOST = "0.0.0.0";\n', 'import * as cfg from "./config.js";\n' + CHECKED + "app.listen(3000, cfg.HOST);\n");
+  assert.deepEqual(ids(await checkAuth(ns)), ["high:net.all-interfaces"]);
+  const obj = await repoWithConfig("imported-obj", 'export const config = { host: "0.0.0.0" };\n', 'import { config } from "./config.js";\n' + CHECKED + "app.listen({ port: 1, host: config.host });\n");
+  assert.deepEqual(ids(await checkAuth(obj)), ["high:net.all-interfaces"]);
+});
+
+test("net: imported loopback default, reassigned or shadowed names are not 'every interface'", async () => {
+  const loop = await repoWithConfig("imported-loop", 'export const HOST = process.env.HOST || "127.0.0.1";\n', 'import { HOST } from "./config.js";\n' + CHECKED + "app.listen(3000, HOST);\n");
+  const letHost = await repo("let-host", CHECKED + 'let HOST = "0.0.0.0";\nHOST = "127.0.0.1";\napp.listen(3000, HOST);\n');
+  const shadow = await repo("shadow-host", CHECKED + 'const HOST = "0.0.0.0";\nfunction start(HOST) { app.listen(3000, HOST); }\nstart("127.0.0.1");\n');
+  for (const d of [loop, letHost, shadow]) assert.deepEqual(ids(await checkAuth(d)), [], d);
+});
+
+test("net: the same name bound in an unrelated function or block doesn't hide an open HOST", async () => {
+  for (const [n, other] of [["param", "function h(HOST) { return HOST; }"], ["local", 'function f() { const HOST = "127.0.0.1"; return HOST; }'], ["block", '{ let HOST = "127.0.0.1"; void HOST; }']]) {
+    assert.deepEqual(ids(await checkAuth(await repo("unrelated-" + n, CHECKED + 'const HOST = "0.0.0.0";\n' + other + "\napp.listen(3000, HOST);\n"))), ["high:net.all-interfaces"], n);
+  }
+  const inner = await repo("inner-local", CHECKED + 'const HOST = "0.0.0.0";\nfunction start() { if (x) { var HOST = pick(); } app.listen(3000, HOST); }\n');
+  assert.deepEqual(ids(await checkAuth(inner)), []);
+});
+
+test("net: constants that import each other in a circle don't hang the scan", async () => {
+  const d = await repoWithConfig("circle", 'import { B } from "./server.js";\nexport const A = B;\n', 'import { A } from "./config.js";\nexport const B = A;\n' + CHECKED + "app.listen(3000, A);\n");
+  assert.deepEqual(ids(await checkAuth(d)), []);
+});
+
+test("net: an authenticated server open by default gets a note on the auth finding, not a new one", async () => {
+  const fs = await checkAuth(await repo("authed-open", HEAD + AUTH + ROUTE + 'app.listen(3000, process.env.HOST || "::");\n'));
+  assert.deepEqual(ids(fs), []);
+  assert.match(fs.find((f) => f.id.startsWith("auth.http-auth-pattern-found")).detail, /every network interface by default/);
+  const local = await checkAuth(await repo("authed-local", HEAD + AUTH + ROUTE + 'app.listen(3000, "127.0.0.1");\n'));
+  assert.doesNotMatch(local.find((f) => f.id.startsWith("auth.http-auth-pattern-found")).detail, /every network interface/);
+});

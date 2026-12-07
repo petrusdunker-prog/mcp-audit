@@ -12,6 +12,12 @@ import type { AuditReport, Finding } from "./types.js";
  * A pattern is a finding id where * matches anything. Rules without a
  * reason, or past their "until" date, are reported and NOT applied. Hidden
  * findings are always counted in the report, so nothing disappears silently.
+ *
+ * The file sits in the scanned folder, so whoever wrote the code also wrote
+ * it. A rule must name a check family and something narrower ("*" or
+ * "toolflow.*" are refused), and hidden HIGH/CRITICAL findings are named in
+ * a LOW line rather than an info one. Scanning code you don't trust: use
+ * --no-ignore, or --ignore-file with your own copy.
  */
 
 export const IGNORE_FILE = ".audit-mcp-ignore";
@@ -27,6 +33,13 @@ export interface IgnoreRule {
 export interface ParsedIgnore {
   rules: IgnoreRule[];
   problems: Finding[];
+}
+
+/** "secret.*.fixtures/*" is fine; "*", "toolflow.*" and "*.foo" are too broad. */
+export function tooBroad(pattern: string): boolean {
+  const family = pattern.match(/^[a-z][a-z0-9-]*\./)?.[0];
+  if (!family) return true;
+  return pattern.slice(family.length).replace(/[*?]/g, "").replace(/^\.+/, "").length < 3;
 }
 
 const globToRegex = (glob: string) =>
@@ -63,6 +76,16 @@ export function parseIgnore(text: string, file = IGNORE_FILE, today = new Date()
       });
       return;
     }
+    if (tooBroad(pattern)) {
+      problems.push({
+        id: `ignore.too-broad.${i + 1}`,
+        severity: "low",
+        title: `Ignore rule on line ${i + 1} is too broad, so it was not applied`,
+        detail: `"${pattern}" in ${file} would hide every finding of a check (or everything). Start with the check family and narrow it to a file or id, e.g. "secret.generic.test/*" or "toolflow.ssrf.src/proxy.ts.*". Copy exact ids with --show-ids.`,
+        location: { file, line: i + 1 },
+      });
+      return;
+    }
     rules.push({ pattern, reason, until, line: i + 1, re: globToRegex(pattern) });
   });
   return { rules, problems };
@@ -72,18 +95,26 @@ export function parseIgnore(text: string, file = IGNORE_FILE, today = new Date()
 export function applyIgnore(report: AuditReport, parsed: ParsedIgnore, file = IGNORE_FILE): AuditReport {
   const used = new Map<IgnoreRule, number>();
   const kept: Finding[] = [];
+  const serious = { critical: 0, high: 0 };
   for (const f of report.findings) {
     const rule = f.severity !== "info" && !f.id.startsWith("ignore.") ? parsed.rules.find((r) => r.re.test(f.id)) : undefined;
-    if (rule) used.set(rule, (used.get(rule) ?? 0) + 1);
-    else kept.push(f);
+    if (rule) {
+      used.set(rule, (used.get(rule) ?? 0) + 1);
+      if (f.severity === "critical" || f.severity === "high") serious[f.severity]++;
+    } else kept.push(f);
   }
   const extra: Finding[] = [...parsed.problems];
   const hidden = [...used.values()].reduce((a, b) => a + b, 0);
   if (hidden > 0) {
+    const named = [serious.critical && `${serious.critical} CRITICAL`, serious.high && `${serious.high} HIGH`].filter(Boolean).join(", ");
     extra.push({
       id: "ignore.summary",
-      severity: "info",
-      title: `${hidden} finding(s) hidden by ${file} (${used.size} rule(s))`,
+      // A hidden HIGH/CRITICAL shouldn't look like a footnote: the file may
+      // have been written by the same person as the code being checked.
+      severity: named ? "low" : "info",
+      title: named
+        ? `${hidden} finding(s) hidden by ${file} (${used.size} rule(s)), including ${named}`
+        : `${hidden} finding(s) hidden by ${file} (${used.size} rule(s))`,
       detail: [...used.entries()].map(([r, n]) => `${r.pattern} (${n}): ${r.reason}`).join("; ").slice(0, 900) + ". Run with --no-ignore to see them.",
       location: { file },
     });
@@ -101,13 +132,43 @@ export function applyIgnore(report: AuditReport, parsed: ParsedIgnore, file = IG
   return { ...report, findings: [...kept, ...extra] };
 }
 
-/** Reads <root>/.audit-mcp-ignore if present and applies it. */
-export async function applyIgnoreFile(report: AuditReport, root: string): Promise<AuditReport> {
+/**
+ * Applies <root>/.audit-mcp-ignore, or `file` instead when given (a file you
+ * keep yourself, for code you don't trust). A missing `file` is an error;
+ * a missing default file just means nothing is ignored.
+ */
+export async function applyIgnoreFile(report: AuditReport, root: string, file?: string): Promise<AuditReport> {
+  let text: string;
+  try {
+    text = await readFile(file ?? path.join(root, IGNORE_FILE), "utf-8");
+  } catch (err) {
+    if (file) throw new Error(`Can't read ignore file "${file}": ${err instanceof Error ? err.message : String(err)}`);
+    return report;
+  }
+  const label = file ? path.basename(file) : IGNORE_FILE;
+  return applyIgnore(report, parseIgnore(text, label), label);
+}
+
+/** For tools that don't apply the folder's ignore file: say that one is there. */
+export async function noteUnappliedIgnoreFile(report: AuditReport, root: string): Promise<AuditReport> {
   let text: string;
   try {
     text = await readFile(path.join(root, IGNORE_FILE), "utf-8");
   } catch {
     return report;
   }
-  return applyIgnore(report, parseIgnore(text), IGNORE_FILE);
+  const rules = text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#")).length;
+  return {
+    ...report,
+    findings: [
+      ...report.findings,
+      {
+        id: "ignore.not-applied",
+        severity: "info",
+        title: `${IGNORE_FILE} found (${rules} rule(s)) but not applied`,
+        detail: "The folder's own ignore file was not trusted, so every finding is shown. Set apply_ignore_file to true if this is your own project.",
+        location: { file: IGNORE_FILE },
+      },
+    ],
+  };
 }

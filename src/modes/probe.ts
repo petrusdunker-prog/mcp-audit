@@ -7,7 +7,7 @@ import { redactReport } from "../mask.js";
 import { NARROW_NAME_PATTERN, MUTATING_ACTION_PATTERN } from "../checks/permissionCheck.js";
 import { generateMalformedArgSets, findingForOutcome, type ProbeOutcome } from "../checks/dynamicCheck.js";
 import { scanTextForInjection, collectText } from "../checks/injectionCheck.js";
-import { connectWithTimeout, classifyConnectError } from "./liveIntrospect.js";
+import { connectWithTimeout, classifyConnectError, listAllPages, truncatedListFinding } from "./liveIntrospect.js";
 
 export interface ProbeTarget {
   command: string;
@@ -133,6 +133,7 @@ export async function auditProbe(target: ProbeTarget): Promise<AuditReport> {
       findings.push({
         id: "probe.connect-failed",
         severity: "medium",
+        incomplete: true,
         title: "Probe INCOMPLETE: could not start or connect to the server",
         detail: `Nothing was probed, so this is NOT a clean result. Reason: ${
           failure.kind === "unreachable" ? failure.reason : `HTTP ${failure.status}`
@@ -141,7 +142,9 @@ export async function auditProbe(target: ProbeTarget): Promise<AuditReport> {
       return report();
     }
 
-    const { tools } = (await client.listTools()) as { tools: ToolInfo[] };
+    const list = await listAllPages<ToolInfo>((cursor) => client.listTools(cursor ? { cursor } : undefined), "tools");
+    const tools = list.items;
+    if (list.truncated) findings.push(truncatedListFinding("tools", "probe", tools.length));
     const decisions = tools.map((t) => ({ tool: t, decision: decideProbe(t, target.allowWrites) }));
     const probeable = decisions.filter((d) => d.decision.probe).map((d) => d.tool);
     const skipped = decisions.filter((d) => !d.decision.probe);

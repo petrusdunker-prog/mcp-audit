@@ -22,11 +22,38 @@ test("toolflow/fs: every unguarded file tool is flagged; writes/deletes are crit
   assert.match(by.read_file.detail, /\.\.\/\.\.\/\.ssh/);
 });
 
-test("toolflow/fs: guarded versions raise nothing critical/high; the inline check is lowered", async () => {
+test("toolflow/fs: guarded versions raise nothing; resolve + startsWith(root + sep) that throws is a full check", async () => {
   const fs = flows(await checkToolFlows(fx("toolflow-fs-fixed")));
-  assert.deepEqual(fs.filter((f) => f.severity === "critical" || f.severity === "high").map((f) => f.title), []);
-  assert.deepEqual(fs.map(tool), ["delete_note"]);
-  assert.equal(fs[0].confidence, "low");
+  assert.deepEqual(fs.map(tool), []);
+});
+
+test("toolflow/gates: near-misses of a strict check are still reported", async () => {
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcp-audit-gates-"));
+  try {
+    await writeFile(path.join(dir, "server.ts"), [
+      'import * as fs from "node:fs";',
+      'import * as path from "node:path";',
+      'const ROOT = "/srv/files";',
+      'const BLOCKED = new Set(["169.254.169.254"]);',
+      'const ALLOWED = new Set(["docs.example.com"]);',
+      // 1. strict: no finding
+      'server.tool("strict_read", { f: z.string() }, async ({ f }) => { const full = path.resolve(ROOT, f); if (!full.startsWith(ROOT + path.sep)) throw new Error("no"); return { content: [{ type: "text", text: fs.readFileSync(full, "utf8") }] }; });',
+      // 2. no separator: /srv/files-evil passes -> still reported (lowered)
+      'server.tool("weak_read", { f: z.string() }, async ({ f }) => { const full = path.resolve(ROOT, f); if (!full.startsWith(ROOT)) throw new Error("no"); return { content: [{ type: "text", text: fs.readFileSync(full, "utf8") }] }; });',
+      // 3. the check doesn't gate anything (just logs)
+      'server.tool("log_only", { f: z.string() }, async ({ f }) => { const full = path.resolve(ROOT, f); if (!full.startsWith(ROOT + path.sep)) console.warn("outside"); return { content: [{ type: "text", text: fs.readFileSync(full, "utf8") }] }; });',
+      // 4. a deny-list is not an allowlist
+      'server.tool("deny_fetch", { url: z.string() }, async ({ url }) => { const u = new URL(url); if (BLOCKED.has(u.hostname)) throw new Error("no"); return { content: [{ type: "text", text: await (await fetch(url)).text() }] }; });',
+      // 5. allowlist: no finding
+      'server.tool("allow_fetch", { url: z.string() }, async ({ url }) => { const u = new URL(url); if (!ALLOWED.has(u.hostname)) throw new Error("no"); return { content: [{ type: "text", text: await (await fetch(url)).text() }] }; });',
+    ].join("\n"));
+    const got = (await checkToolFlows(dir)).filter((f) => /^toolflow\.(path-traversal|ssrf)\./.test(f.id)).map((f) => f.title.match(/Tool "([^"]+)"/)[1]).sort();
+    assert.deepEqual(got, ["deny_fetch", "log_only", "weak_read"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("toolflow: a local helper named like an fs/child_process function is not a sink", async () => {

@@ -1,21 +1,26 @@
 import type { AuditReport, Finding, Severity } from "./types.js";
 import { severityRank, SEVERITY_LABEL } from "./severity.js";
 
-export type DriftStatus = "new" | "resolved";
+export type DriftStatus = "new" | "worse" | "resolved";
 
 export interface DriftEntry {
   status: DriftStatus;
-  /** For "new": the finding as it is now. For "resolved": the finding as it
-   *  was in the baseline (it no longer exists to describe "as it is now"). */
+  /** For "new" and "worse": the finding as it is now. For "resolved": the
+   *  finding as it was in the baseline (it no longer exists to describe "as
+   *  it is now"). */
   finding: Finding;
+  /** For "worse": the severity it had in the baseline. */
+  wasSeverity?: Severity;
 }
 
 export interface DriftSummary {
   newCount: number;
+  /** Findings in both scans whose severity went up (LOW -> CRITICAL). */
+  worseCount: number;
   resolvedCount: number;
   /** The single number a human should look at first: the worst severity
-   *  among *new* findings, or null if nothing new appeared. A resolved
-   *  CRITICAL is good news; a new LOW is still the thing to check first. */
+   *  among new or worse findings, or null if nothing new appeared. A
+   *  resolved CRITICAL is good news; a new LOW is still the thing to check. */
   highestNewSeverity: Severity | null;
 }
 
@@ -36,8 +41,9 @@ export interface DriftReport {
 /**
  * Diffs two scans of (nominally) the same target by finding id. A finding's
  * id is the identity key: present in current but not baseline = "new",
- * present in baseline but not current = "resolved", present in both =
- * unchanged (and excluded from the result).
+ * present in baseline but not current = "resolved", present in both with a
+ * higher severity now = "worse" (a dependency gaining a critical CVE keeps
+ * its id), otherwise unchanged (and excluded from the result).
  *
  * This does NOT try to pair up "the same check got worse" (e.g. an
  * auth-pattern-found finding disappearing while a no-auth-pattern finding
@@ -47,15 +53,20 @@ export interface DriftReport {
  * is a possible later refinement, not required for this to be useful.
  */
 export function diffReports(baseline: AuditReport, current: AuditReport): DriftReport {
-  const baselineIds = new Set(baseline.findings.map((f) => f.id));
+  // Same id twice in one report: compare against its worst baseline copy.
+  const baselineSeverity = new Map<string, Severity>();
+  for (const f of baseline.findings) {
+    const had = baselineSeverity.get(f.id);
+    if (!had || severityRank(f.severity) < severityRank(had)) baselineSeverity.set(f.id, f.severity);
+  }
   const currentIds = new Set(current.findings.map((f) => f.id));
 
   const entries: DriftEntry[] = [];
 
   for (const finding of current.findings) {
-    if (!baselineIds.has(finding.id)) {
-      entries.push({ status: "new", finding });
-    }
+    const was = baselineSeverity.get(finding.id);
+    if (!was) entries.push({ status: "new", finding });
+    else if (severityRank(finding.severity) < severityRank(was)) entries.push({ status: "worse", finding, wasSeverity: was });
   }
   for (const finding of baseline.findings) {
     if (!currentIds.has(finding.id)) {
@@ -65,11 +76,12 @@ export function diffReports(baseline: AuditReport, current: AuditReport): DriftR
 
   entries.sort((a, b) => severityRank(a.finding.severity) - severityRank(b.finding.severity));
 
-  const newEntries = entries.filter((e) => e.status === "new");
+  const count = (s: DriftStatus) => entries.filter((e) => e.status === s).length;
   const summary: DriftSummary = {
-    newCount: newEntries.length,
-    resolvedCount: entries.length - newEntries.length,
-    highestNewSeverity: newEntries[0]?.finding.severity ?? null,
+    newCount: count("new"),
+    worseCount: count("worse"),
+    resolvedCount: count("resolved"),
+    highestNewSeverity: entries.find((e) => e.status !== "resolved")?.finding.severity ?? null,
   };
 
   return {
@@ -83,6 +95,7 @@ export function diffReports(baseline: AuditReport, current: AuditReport): DriftR
 
 const STATUS_LABEL: Record<DriftStatus, string> = {
   new: "NEW",
+  worse: "WORSE",
   resolved: "RESOLVED",
 };
 
@@ -96,17 +109,18 @@ export function printDrift(drift: DriftReport): void {
   }
 
   if (drift.entries.length === 0) {
-    console.log("No drift — nothing new, nothing resolved since the baseline.");
+    console.log("No drift — nothing new, worse or resolved since the baseline.");
     return;
   }
 
   for (const entry of drift.entries) {
-    console.log(`${STATUS_LABEL[entry.status]} ${SEVERITY_LABEL[entry.finding.severity]} ${entry.finding.title}`);
+    const was = entry.wasSeverity ? ` (was ${entry.wasSeverity.toUpperCase()})` : "";
+    console.log(`${STATUS_LABEL[entry.status]} ${SEVERITY_LABEL[entry.finding.severity]}${was} ${entry.finding.title}`);
     console.log(`  ${entry.finding.detail}`);
   }
 
   console.log(
-    `\n${drift.summary.newCount} new, ${drift.summary.resolvedCount} resolved.` +
+    `\n${drift.summary.newCount} new, ${drift.summary.worseCount} worse, ${drift.summary.resolvedCount} resolved.` +
       (drift.summary.highestNewSeverity ? ` Highest new severity: ${drift.summary.highestNewSeverity}.` : "")
   );
 }

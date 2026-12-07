@@ -119,6 +119,10 @@ const RULE_CATALOG: { prefix: string; rule: RuleInfo }[] = [
     rule: { id: "mcp-audit/toxic-flow", name: "Toxic flow across tools", shortDescription: "One server's tools can read untrusted content, reach private data and send data out, so injected text can chain them into a leak" },
   },
   {
+    prefix: "agent.",
+    rule: { id: "mcp-audit/agent-permissions", name: "Loosens an AI agent's permissions", shortDescription: "Code starts an AI agent with approvals off, or an installer pre-approves commands or adds hooks in AI settings" },
+  },
+  {
     prefix: "skill.",
     rule: { id: "mcp-audit/agent-skill-risk", name: "Risky agent skill", shortDescription: "A SKILL.md or its scripts hide instructions, download and run code, run hidden payloads or handle credentials next to a network call" },
   },

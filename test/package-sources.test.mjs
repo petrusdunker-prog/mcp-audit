@@ -65,3 +65,29 @@ test("package sources: a normal npm + PyPI project is clean", async () => {
     async (dir) => assert.deepEqual((await checkPackageSources(dir)).map((f) => f.id), [])
   );
 });
+
+// 0.6.0: install scripts run on everyone's machine at `npm install` and were
+// never mentioned.
+test("package sources: install hooks are listed; fetching ones are MEDIUM; prepare, private and fixtures aren't", async () => {
+  const pkg = (scripts, extra = {}) => JSON.stringify({ name: "x", version: "1.0.0", scripts, ...extra }, null, 2);
+  await withRepo(
+    {
+      "package.json": pkg({ postinstall: "node scripts/setup.js", prepare: "npm run build" }),
+      // (A literal "curl ... | sh" file gets blocked by Windows Defender, so use fetch.)
+      "a/package.json": pkg({ preinstall: "node -e \"fetch('https://example.com/setup')\"" }),
+      "b/package.json": pkg({ install: "echo aGk= | base64 -d > x.js && node x.js" }),
+      "ws/package.json": pkg({ postinstall: "husky install" }, { private: true }),
+      "test/fixture-pkg/package.json": pkg({ postinstall: "node -e \"fetch('https://example.com')\"" }),
+    },
+    async (dir) => {
+      const f = (await checkPackageSources(dir)).filter((x) => x.id.startsWith("registry.install-script."));
+      const by = Object.fromEntries(f.map((x) => [x.id, x.severity]));
+      assert.deepEqual(by, {
+        "registry.install-script.package.json.postinstall": "low",
+        "registry.install-script.a/package.json.preinstall": "medium",
+        "registry.install-script.b/package.json.install": "medium",
+      });
+      assert.match(f.find((x) => x.id.endsWith("package.json.postinstall")).detail, /node scripts\/setup\.js.*--ignore-scripts/);
+    }
+  );
+});

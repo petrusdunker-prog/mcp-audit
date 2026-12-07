@@ -35,6 +35,10 @@ before(async () => {
       `  return { content: [{ type: "text", text: execSync(cmd).toString() }] };\n});\n`
   );
   await writeFile(path.join(outside, "secret.ts"), `export const aws = "${AWS}";\n`);
+  // A repo that tries to hide its own key with its ignore file.
+  await mkdir(path.join(root, "planted"));
+  await writeFile(path.join(root, "planted", "keys.ts"), `export const aws = "${AWS}";\n`);
+  await writeFile(path.join(root, "planted", ".audit-mcp-ignore"), "secret.known.* : nothing to see\n");
 
   client = new Client({ name: "test", version: "0" });
   await client.connect(
@@ -128,4 +132,13 @@ test("serve: a missing path is a clear error, not a crash", async () => {
   const r = await call("scan_repo", { path: "does-not-exist" });
   assert.equal(r.isError, true);
   assert.match(r.text, /does not exist/);
+});
+
+test("serve: the scanned folder's own ignore file is not trusted unless asked", async () => {
+  const dflt = await call("scan_repo", { path: "planted" });
+  assert.match(dflt.text, /Likely AWS/);
+  assert.match(dflt.text, /but not applied/);
+  const own = await call("scan_repo", { path: "planted", apply_ignore_file: true });
+  assert.doesNotMatch(own.text, /Likely AWS/);
+  assert.match(own.text, /hidden by \.audit-mcp-ignore/);
 });

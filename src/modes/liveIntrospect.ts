@@ -13,6 +13,44 @@ import { checkToolAnnotations } from "../checks/annotationCheck.js";
 import { checkToxicFlows } from "../checks/toxicFlowCheck.js";
 import { checkPromptInjection, scanTextForInjection, collectText } from "../checks/injectionCheck.js";
 
+/** More pages than any honest server needs; past it, say the list was cut. */
+export const MAX_LIST_PAGES = 100;
+
+/**
+ * Follows nextCursor until the server stops sending one. A server can hide
+ * a tool on page two from an auditor that reads only page one. Stops at
+ * MAX_LIST_PAGES or a repeated cursor and reports that as `truncated`.
+ */
+export async function listAllPages<T>(
+  fetchPage: (cursor?: string) => Promise<{ nextCursor?: string }>,
+  key: string
+): Promise<{ items: T[]; truncated: boolean; pages: number }> {
+  const items: T[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let pages = 1; pages <= MAX_LIST_PAGES; pages++) {
+    const page = (await fetchPage(cursor)) as { nextCursor?: string } & Record<string, unknown>;
+    const got = page[key];
+    if (Array.isArray(got)) items.push(...(got as T[]));
+    const next = page.nextCursor;
+    if (typeof next !== "string" || next === "") return { items, truncated: false, pages };
+    if (seen.has(next)) return { items, truncated: true, pages };
+    seen.add(next);
+    cursor = next;
+  }
+  return { items, truncated: true, pages: MAX_LIST_PAGES };
+}
+
+/** The finding for a list that had to be cut short. */
+export function truncatedListFinding(what: string, prefix: string, count: number): Finding {
+  return {
+    id: `${prefix}.list-truncated.${what}`,
+    severity: "medium",
+    title: `Stopped reading the server's ${what} list after ${count} item(s): it never ended`,
+    detail: `The server either repeated a page cursor or kept sending pages past ${MAX_LIST_PAGES}. Any ${what} after that point were NOT checked. An honest server ends its list; this one may be hiding entries.`,
+  };
+}
+
 export interface LiveTarget {
   command?: string;
   args?: string[];
@@ -89,6 +127,7 @@ function failureFinding(target: LiveTarget, failure: ConnectFailure): Finding {
     return {
       id: "live.http-unexpected-status",
       severity: "medium",
+      incomplete: true,
       title: `Auth check INCOMPLETE: server answered HTTP ${failure.status}`,
       detail: `HTTP ${failure.status} is not an authentication refusal, so this does NOT show that auth is enforced. Check that the URL points at the MCP endpoint (often /mcp) and re-run.`,
     };
@@ -97,6 +136,7 @@ function failureFinding(target: LiveTarget, failure: ConnectFailure): Finding {
   return {
     id: "live.connect-failed",
     severity: "medium",
+    incomplete: true,
     title: "Live audit INCOMPLETE: could not connect to target",
     detail: `Nothing was audited, so this is NOT a clean result. Reason: ${reason}`,
   };
@@ -130,11 +170,17 @@ async function auditReturnedText(client: Client, readResources: boolean): Promis
 
   if (caps.prompts) {
     try {
-      const { prompts } = await client.listPrompts();
+      const list = await listAllPages<Awaited<ReturnType<Client["listPrompts"]>>["prompts"][number]>(
+        (cursor) => client.listPrompts(cursor ? { cursor } : undefined),
+        "prompts"
+      );
+      const prompts = list.items;
+      if (list.truncated) findings.push(truncatedListFinding("prompts", "live", prompts.length));
       checked.push(`${prompts.length} prompt(s)`);
-      for (const p of prompts.slice(0, MAX_PROMPTS)) {
+      // Metadata of every prompt; content (prompts/get) of the first few.
+      for (const [i, p] of prompts.entries()) {
         findings.push(...scanTextForInjection(collectText(p), `Prompt "${p.name}" metadata`, `prompt.${p.name}`));
-        if (!(p.arguments ?? []).some((a) => a.required)) {
+        if (i < MAX_PROMPTS && !(p.arguments ?? []).some((a) => a.required)) {
           try {
             const got = await client.getPrompt({ name: p.name, arguments: {} });
             findings.push(...scanTextForInjection(collectText(got.messages), `Prompt "${p.name}" content`, `prompt-content.${p.name}`));
@@ -150,7 +196,12 @@ async function auditReturnedText(client: Client, readResources: boolean): Promis
 
   if (caps.resources) {
     try {
-      const { resources } = await client.listResources();
+      const list = await listAllPages<Awaited<ReturnType<Client["listResources"]>>["resources"][number]>(
+        (cursor) => client.listResources(cursor ? { cursor } : undefined),
+        "resources"
+      );
+      const resources = list.items;
+      if (list.truncated) findings.push(truncatedListFinding("resources", "live", resources.length));
       checked.push(`${resources.length} resource(s)${readResources ? "" : " (metadata only)"}`);
       for (const r of resources.slice(0, readResources ? MAX_RESOURCES : resources.length)) {
         findings.push(...scanTextForInjection(collectText(r), `Resource "${r.name ?? r.uri}" metadata`, `resource.${r.uri}`));
@@ -200,7 +251,12 @@ export async function auditLive(target: LiveTarget): Promise<AuditReport> {
     await connectWithTimeout(client, transport);
     // Fetch tools before claiming "no auth": a server may accept the
     // handshake and only refuse on the first real request.
-    const { tools } = await client.listTools();
+    const list = await listAllPages<Awaited<ReturnType<Client["listTools"]>>["tools"][number]>(
+      (cursor) => client.listTools(cursor ? { cursor } : undefined),
+      "tools"
+    );
+    const tools = list.items;
+    if (list.truncated) findings.push(truncatedListFinding("tools", "live", tools.length));
 
     if (target.url) {
       findings.push({

@@ -9,10 +9,33 @@ authentication, vulnerable dependencies, leaked secrets, and overly broad tool
 permissions — the kind of issues that show up repeatedly across public MCP
 servers today.
 
-## Status: v0.5.0 (Phase 13.5: skills, toxic flows, ignore file, package sources)
+## Status: v0.6.0 (fewer false all-clears, AI permissions, install scripts)
 
 Also runs as an MCP server (`serve`), a Claude skill (`install-skill`) and a
 pre-commit hook (`init-hook`). See the sections below.
+
+New in v0.6.0:
+
+- **What it lets other AIs do:** code that starts an AI agent with its
+  permission prompts off (`--dangerously-skip-permissions`, `bypassPermissions`,
+  `danger-full-access`, `--yolo`), and installers that pre-approve commands or
+  add hooks in your AI tool's settings. Only registering an MCP server isn't
+  flagged. Reads JS/TS, Python and shell/PowerShell.
+- **Fewer false all-clears:**
+  - A repo's own `.audit-mcp-ignore` can't hide everything any more, and a
+    hidden HIGH/CRITICAL is named. `--ignore-file` applies your own rules
+    to code you don't trust.
+  - MCP SDK v2 servers (`setRequestHandler("tools/call")`, Python
+    `on_call_tool=`, the new HTTP transports) are recognised.
+  - A `SKILL.md` over 1 MB is still checked (the first 1 MB) and flagged.
+  - `--fail-on` fails when `live` or `probe` couldn't connect at all.
+  - Baselines report a finding that got worse (LOW to CRITICAL).
+  - `live` and `probe` read every page of a server's tool list.
+- **Install scripts:** `preinstall`/`install`/`postinstall` in package.json
+  are listed (npm runs them on everyone's machine at install); MEDIUM if
+  they download or decode something.
+- **Less noise:** 3 or more credential guesses in test files become one
+  finding that lists every spot (26 lines to 1 on context7).
 
 New in v0.5.0 (Phase 13.5):
 
@@ -272,9 +295,17 @@ toolflow.ssrf.src/proxy.ts.*  : host is checked by the gateway until 2027-03-01
   and is reported, so accepted risks get looked at again.
 - Hidden findings are always counted ("12 finding(s) hidden by
   .audit-mcp-ignore"), and rules that match nothing are listed.
-- `scan`, `staged` (the pre-commit hook), the MCP server and the GitHub
-  Action all use it. `--no-ignore` shows everything; `--show-ids` prints ids
-  to copy into rules.
+- A rule must start with a check family and narrow it down: `*` or
+  `toolflow.*` is refused and reported, because it would hide everything (or
+  a whole check).
+- If a hidden finding is HIGH or CRITICAL, the summary says so as a LOW
+  finding ("including 1 CRITICAL") rather than a quiet note.
+- `scan`, `staged` (the pre-commit hook) and the GitHub Action use it.
+  `--no-ignore` shows everything; `--show-ids` prints ids to copy into rules.
+- **Scanning code you didn't write?** The ignore file was written by the same
+  person as the code. Use `--no-ignore`, or `--ignore-file <your-file>` to
+  apply your own rules instead. The MCP server (`serve`) doesn't apply a
+  folder's ignore file unless the AI passes `apply_ignore_file: true`.
 - Review changes to this file like code (for example with CODEOWNERS): a rule
   added in a pull request can hide a real problem.
 
@@ -328,7 +359,8 @@ node dist/cli.js scan ./path --format json
 node dist/cli.js scan ./path --format sarif > results.sarif
 node dist/cli.js live --format json npx -y @modelcontextprotocol/server-everything  # flags must come BEFORE the stdio command
 
-# Exit 1 if any finding is at least this severe — for CI
+# Exit 1 if any finding is at least this severe — for CI. Also exits 1,
+# at any level, when live/probe couldn't connect: nothing checked isn't a pass.
 node dist/cli.js scan ./path --fail-on high
 ```
 
@@ -384,11 +416,11 @@ every time:
 # First time: accept the current state as the baseline
 node dist/cli.js scan ./path --write-baseline .mcp-audit-baseline.json
 
-# Later: diff against it — only NEW and RESOLVED findings are shown,
-# unchanged ones (already-accepted state) are silent
+# Later: diff against it — only NEW, WORSE (same finding, higher severity)
+# and RESOLVED findings are shown; unchanged ones are silent
 node dist/cli.js scan ./path --baseline .mcp-audit-baseline.json
 
-# --fail-on in baseline mode only looks at NEW findings
+# --fail-on in baseline mode only looks at NEW and WORSE findings
 node dist/cli.js scan ./path --baseline .mcp-audit-baseline.json --fail-on critical
 
 # Diff against the old baseline, then accept the new state in one command
@@ -423,7 +455,7 @@ Published at [petrusdunker-prog/mcp-audit](https://github.com/petrusdunker-prog/
 repo:
 
 ```yaml
-- uses: petrusdunker-prog/mcp-audit@v0.5.0   # pin a release tag (or a commit SHA)
+- uses: petrusdunker-prog/mcp-audit@v0.6.0   # pin a release tag (or a commit SHA)
   with:
     path: .                                   # repo to scan, default "."
     fail-on: high                             # optional; omit to never fail the job on findings
@@ -463,7 +495,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: petrusdunker-prog/mcp-audit@v0.5.0
+      - uses: petrusdunker-prog/mcp-audit@v0.6.0
         with:
           fail-on: high
 ```
@@ -542,6 +574,11 @@ one-off manual checks used while building each phase — this is what CI runs.
   not nested/hoisted workspace members — in an npm-workspaces monorepo,
   scan each workspace member's own directory (where its `package.json` is),
   not just the root.
+- **AI-permission checks don't read Go, Rust or JSON profiles**, so an agent
+  started with approvals off from those isn't seen. They also can't tell
+  whether the agent runs inside a real sandbox.
+- **Hand-written Python MCP servers (no SDK) are recognised but not analysed.**
+  The report says so.
 - **The generic secret heuristic is noisy on real codebases** — validated
   against 17 real public MCP servers (see `VALIDATION.md`), its two biggest
   false-positive sources are test/e2e fixture values and documentation prose
@@ -624,6 +661,9 @@ This closes out the originally-planned roadmap (phases 0-9) end to end.
     `init-hook` / `staged`, badges, and release through npm trusted publishing.
 13.5. ~~Skills, toxic flows, ignore file, package sources~~ (v0.5.0): scanning skill files, toxic flows across tools, an ignore file with reasons, and where
     packages are downloaded from.
+13.6. ~~Fewer false all-clears~~ (v0.6.0): a scanned repo's ignore file, MCP SDK v2, oversized
+    skills, connection failures, findings that got worse and paged tool lists no longer pass
+    as clean; AI-permission checks, install scripts, grouped test-file guesses.
 14. Scan 50–100 public servers, disclose privately, publish the results.
 
 **Explicitly out of scope for this roadmap:** watching actual tool-call

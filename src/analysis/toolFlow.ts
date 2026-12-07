@@ -159,10 +159,11 @@ function resolveHandler(a: Node | undefined, fns: Map<string, Node>, depth = 0):
  *  - server.registerTool(name, config, handler)
  *  - server.tool(name, [description], [schema], [annotations], handler)
  *  - server.setRequestHandler(CallToolRequestSchema, handler) (one
- *    dispatcher for all tools; input is request.params.arguments)
+ *    dispatcher for all tools; input is request.params.arguments), or
+ *    setRequestHandler("tools/call", handler) in SDK v2
  * The name may be a string or a constant; handlers may be wrapped in calls.
  */
-export function findToolHandlers(ast: Node): ToolHandler[] {
+export function findToolHandlers(ast: Node, opts: { includeNoInput?: boolean } = {}): ToolHandler[] {
   const fns = functionsByName(ast);
   const consts = constStrings(ast);
   const handlers: ToolHandler[] = [];
@@ -179,9 +180,13 @@ export function findToolHandlers(ast: Node): ToolHandler[] {
       if (!fn) return;
       const tainted = new Set<string>();
       bindingNames(fn.params?.[0], tainted);
-      if (tainted.size === 0) return;
+      if (tainted.size === 0 && !opts.includeNoInput) return;
       handlers.push({ tool: toolName, fn, tainted, taintedPaths: [] });
-    } else if (name === "setRequestHandler" && args.length >= 2 && memberPath(args[0])?.endsWith("CallToolRequestSchema")) {
+    } else if (
+      name === "setRequestHandler" &&
+      args.length >= 2 &&
+      (memberPath(args[0])?.endsWith("CallToolRequestSchema") || stringValue(args[0]) === "tools/call")
+    ) {
       const fn = resolveHandler(args[1], fns);
       if (!fn) return;
       const p = fn.params?.[0];
@@ -257,6 +262,207 @@ export function findToolMeta(ast: Node): ToolMeta[] {
     out.push({ name: toolName, description, annotations, line: n.loc?.start.line });
     return undefined;
   });
+  // Low-level servers list tools as plain objects in the ListTools handler:
+  // { name: "x", description: "...", inputSchema: {...}, annotations: {...} }
+  const seen = new Set(out.map((m) => m.name));
+  walk(ast, (n) => {
+    if (n.type !== "ObjectExpression") return undefined;
+    const props = new Map<string, Node>();
+    for (const p of n.properties ?? []) {
+      const k = p.type === "ObjectProperty" && !p.computed ? (p.key?.name ?? p.key?.value) : undefined;
+      if (typeof k === "string") props.set(k, p.value);
+    }
+    if (!props.has("inputSchema") && !props.has("input_schema")) return undefined;
+    const nameNode = props.get("name");
+    const toolName = stringValue(nameNode) ?? (nameNode?.type === "Identifier" ? consts.get(nameNode.name) : undefined);
+    if (!toolName || seen.has(toolName)) return undefined;
+    seen.add(toolName);
+    out.push({ name: toolName, description: stringValue(props.get("description")), annotations: objectBooleans(props.get("annotations")), line: n.loc?.start.line });
+    return undefined;
+  });
+  return out;
+}
+
+const DESTRUCTIVE_CALL = new Set(["rm", "rmSync", "rmdir", "rmdirSync", "unlink", "unlinkSync", "truncate", "truncateSync", "rimraf", "remove", "removeSync", "emptyDir", "emptyDirSync"]);
+const AMBIGUOUS_CALL = new Set(["remove", "removeSync", "emptyDir", "emptyDirSync", "outputFile", "outputFileSync", "cp"]);
+const MUTATING_CALL = new Set(["writeFile", "writeFileSync", "appendFile", "appendFileSync", "mkdir", "mkdirSync", "rename", "renameSync", "copyFile", "copyFileSync", "cp", "cpSync", "createWriteStream", "outputFile", "outputFileSync"]);
+
+export interface CodeEffect {
+  effect: "destructive" | "mutating";
+  /** The call that shows it, e.g. "rm(...)". */
+  call: string;
+}
+
+/**
+ * What each tool's code does to files, whatever its name says: deletes
+ * (rm, unlink, ...) or writes (writeFile, mkdir, ...). Looks in the handler
+ * and in same-file helpers it calls (one hop). For a single CallTool
+ * dispatcher, calls are attributed to tools by `case "name":` or
+ * `if (name === "name")` blocks.
+ */
+export function toolCodeEffects(ast: Node): Map<string, CodeEffect> {
+  const fns = functionsByName(ast);
+  const out = new Map<string, CodeEffect>();
+  const effectOf = (body: Node | undefined, hop = 0): CodeEffect | undefined => {
+    let best: CodeEffect | undefined;
+    walk(body, (n) => {
+      if (best?.effect === "destructive") return false;
+      if (n.type !== "CallExpression") return undefined;
+      const name = calleeName(n);
+      if (!name) return undefined;
+      // fs.rm / fsp.unlink / bare rm(...). remove()/emptyDir() only count on
+      // an fs-extra-like owner: as bare calls they could be anything.
+      const owner = n.callee?.type === "MemberExpression" ? memberPath(n.callee.object) ?? "?" : "";
+      const fsOwner = /(^|\.)(fs|fsp|fse|fsPromises|promises|fsExtra)$/.test(owner);
+      const fsLike = fsOwner || (owner === "" && !AMBIGUOUS_CALL.has(name));
+      if (fsLike && DESTRUCTIVE_CALL.has(name)) best = { effect: "destructive", call: `${name}(...)` };
+      else if (fsLike && MUTATING_CALL.has(name) && !best) best = { effect: "mutating", call: `${name}(...)` };
+      else if (hop === 0 && n.callee?.type === "Identifier" && fns.has(name)) {
+        const inner = effectOf(fns.get(name)!.body, hop + 1);
+        if (inner && (!best || inner.effect === "destructive")) best = inner;
+      }
+      return undefined;
+    });
+    return best;
+  };
+  const set = (tool: string, e: CodeEffect | undefined) => {
+    if (!e) return;
+    const prev = out.get(tool);
+    if (!prev || (prev.effect === "mutating" && e.effect === "destructive")) out.set(tool, e);
+  };
+  for (const h of findToolHandlers(ast, { includeNoInput: true })) {
+    if (h.tool !== "(CallTool handler)") {
+      set(h.tool, effectOf(h.fn.body));
+      continue;
+    }
+    walk(h.fn.body, (n) => {
+      if (n.type === "SwitchCase" && stringValue(n.test)) set(stringValue(n.test)!, effectOf(n.consequent));
+      if (n.type === "IfStatement" && n.test?.type === "BinaryExpression" && (n.test.operator === "===" || n.test.operator === "==")) {
+        const lit = stringValue(n.test.right) ?? stringValue(n.test.left);
+        if (lit) set(lit, effectOf(n.consequent));
+      }
+      return undefined;
+    });
+  }
+  return out;
+}
+
+const isLiteral = (n: Node | undefined): boolean =>
+  !!n &&
+  (n.type === "StringLiteral" ||
+    n.type === "NumericLiteral" ||
+    n.type === "BooleanLiteral" ||
+    n.type === "NullLiteral" ||
+    (n.type === "TemplateLiteral" && n.expressions.length === 0) ||
+    (n.type === "ArrayExpression" && (n.elements ?? []).every(isLiteral)) ||
+    (n.type === "ObjectExpression" && (n.properties ?? []).every((p: Node) => p.type === "ObjectProperty" && !p.computed && isLiteral(p.value))));
+
+/** Property names that hold a literal in every object of a list. */
+function literalPropsOfAll(elements: Node[]): Set<string> {
+  let common: Set<string> | undefined;
+  for (const e of elements) {
+    if (e?.type !== "ObjectExpression") return new Set();
+    const here = new Set<string>();
+    for (const p of e.properties ?? []) {
+      const k = p.type === "ObjectProperty" && !p.computed ? (p.key?.name ?? p.key?.value) : undefined;
+      if (typeof k === "string" && isLiteral(p.value)) here.add(k);
+    }
+    common = common ? new Set([...common].filter((k) => here.has(k))) : here;
+  }
+  return common ?? new Set();
+}
+
+/** x.replace(/'/g, "''") (PowerShell/SQL) or x.replace(/'/g, "'\\''") (sh):
+ *  single quotes escaped for a single-quoted string, where nothing else is
+ *  special. Escaping " with a backslash does NOT count: inside double quotes
+ *  a shell still expands $(...) and backticks. */
+function isQuoteEscape(pattern: Node | undefined, replacement: Node | undefined): boolean {
+  if (pattern?.type !== "RegExpLiteral" || !pattern.flags?.includes("g")) return false;
+  if (pattern.pattern !== "'" && pattern.pattern !== "\\'") return false;
+  const rep = stringValue(replacement);
+  return rep === "''" || rep === "'\\''";
+}
+
+/** Names of file-level constants that are pure literal lookup tables. */
+export function literalTableNames(ast: Node): Set<string> {
+  const out = new Set<string>();
+  walk(ast, (n) => {
+    // Only `const` tables: a `let` can be replaced.
+    if (n.type !== "VariableDeclaration" || n.kind !== "const") return undefined;
+    for (const d of n.declarations ?? []) {
+      if (d.id?.type !== "Identifier") continue;
+      let init = d.init;
+      while (init && (init.type === "TSAsExpression" || init.type === "TSSatisfiesExpression")) init = init.expression;
+      if ((init?.type === "ObjectExpression" || init?.type === "ArrayExpression") && isLiteral(init)) out.add(d.id.name);
+    }
+    return undefined;
+  });
+  // ...and never written to: TABLE[k] = x, TABLE.push(x), Object.assign(TABLE, ...)
+  if (out.size > 0) {
+    walk(ast, (n) => {
+      if (n.type === "AssignmentExpression" && (n.left?.type === "MemberExpression" || n.left?.type === "OptionalMemberExpression") && n.left.object?.type === "Identifier") out.delete(n.left.object.name);
+      if (n.type === "CallExpression") {
+        const c = n.callee;
+        if ((c?.type === "MemberExpression" || c?.type === "OptionalMemberExpression") && c.object?.type === "Identifier" && /^(push|unshift|splice|fill|copyWithin|set|sort|reverse)$/.test(c.property?.name ?? "")) out.delete(c.object.name);
+        if (calleeName(n) === "assign" && n.arguments?.[0]?.type === "Identifier") out.delete(n.arguments[0].name);
+      }
+      return undefined;
+    });
+  }
+  return out;
+}
+
+/**
+ * Functions in a file whose every return is an encoded URL: u.toString() /
+ * u.href / String(u) for u = new URL(...) or new URLSearchParams(...), or
+ * new URLSearchParams(...).toString() directly. Maps each to the parameter
+ * positions that reach the URL's base (new URL(base)): input there still
+ * picks the host, so a call only cleans when those arguments are clean.
+ */
+export function urlEncoderNames(fns: Map<string, Node>): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  const isUrlCtor = (n: Node | undefined) => n?.type === "NewExpression" && (n.callee?.name === "URL" || n.callee?.name === "URLSearchParams");
+  for (const [name, fn] of fns) {
+    const urlVars = new Set<string>();
+    const baseExprs: Node[] = [];
+    const returns: Node[] = [];
+    let mutated = false;
+    walk(fn.body, (n) => {
+      if (isFunction(n) && n !== fn) return false;
+      if (n.type === "VariableDeclarator" && n.id?.type === "Identifier" && isUrlCtor(n.init)) urlVars.add(n.id.name);
+      if (n.type === "NewExpression" && n.callee?.name === "URL") baseExprs.push(...(n.arguments ?? []));
+      if (n.type === "ReturnStatement") returns.push(n.argument);
+      // u.href = x / u.host = x / u = x: the URL is no longer the fixed one.
+      if (n.type === "AssignmentExpression") {
+        const left = n.left;
+        if (left?.type === "Identifier" || (left?.type === "MemberExpression" && /^(href|host|hostname|protocol|origin|port|pathname|username|password)$/.test(left.property?.name ?? ""))) mutated = true;
+      }
+      return undefined;
+    });
+    if (mutated && [...urlVars].length > 0) continue;
+    if (fn.body?.type !== "BlockStatement") returns.push(fn.body);
+    const encoded = (r: Node | undefined): boolean => {
+      if (!r) return false;
+      const obj = r.type === "CallExpression" ? (calleeName(r) === "toString" ? r.callee.object : calleeName(r) === "String" ? r.arguments?.[0] : undefined) : r.type === "MemberExpression" && r.property?.name === "href" ? r.object : undefined;
+      return !!obj && ((obj.type === "Identifier" && urlVars.has(obj.name)) || isUrlCtor(obj));
+    };
+    if (returns.length === 0 || !returns.every(encoded)) continue;
+    const baseParams: number[] = [];
+    (fn.params ?? []).forEach((p: Node, i: number) => {
+      const names = new Set<string>();
+      bindingNames(p, names);
+      const used = baseExprs.some((b) => {
+        let hit = false;
+        walk(b, (x) => {
+          if (x.type === "Identifier" && names.has(x.name)) hit = true;
+          return undefined;
+        });
+        return hit;
+      });
+      if (used) baseParams.push(i);
+    });
+    out.set(name, baseParams);
+  }
   return out;
 }
 
@@ -276,6 +482,7 @@ export function pathGuardKind(fn: Node): "strict" | "prefix" | undefined {
   let dotdot = false;
   let resolves = false;
   let prefix = false;
+  let sepPrefix = false;
   walk(fn.body, (n) => {
     if (n.type !== "CallExpression") return undefined;
     const name = calleeName(n);
@@ -285,13 +492,30 @@ export function pathGuardKind(fn: Node): "strict" | "prefix" | undefined {
       const a = n.arguments?.[0];
       const lit = stringValue(a) ?? (a?.type === "BinaryExpression" ? stringValue(a.left) : undefined);
       if (lit !== undefined && lit.startsWith("..")) dotdot = true;
+      else if (isSepSuffixed(a)) sepPrefix = true;
       else if (a && a.type !== "StringLiteral" && a.type !== "TemplateLiteral") prefix = true;
     }
     return undefined;
   });
   if (relative && dotdot) return "strict";
-  if (resolves && prefix) return "prefix";
+  // resolve + startsWith anywhere in a helper only counts as a check: these
+  // calls aren't linked to the value returned or to a rejection. Helpers
+  // that really gate and return the value are found by their gates instead
+  // (see guardsFor / collectStrictGates).
+  if (resolves && (prefix || sepPrefix)) return "prefix";
   return undefined;
+}
+
+/** root + sep, root + path.sep, root + "/", `${root}/`, `${root}${sep}`. */
+export function isSepSuffixed(a: Node | undefined): boolean {
+  if (!a) return false;
+  const isSep = (x: Node | undefined) => !!x && (x.type === "Identifier" ? x.name === "sep" : memberPath(x)?.endsWith(".sep") === true || stringValue(x) === "/" || stringValue(x) === "\\");
+  if (a.type === "BinaryExpression" && a.operator === "+") return isSep(a.right) || (a.right?.type === "StringLiteral" && /[\\/]$/.test(a.right.value));
+  if (a.type === "TemplateLiteral" && a.expressions.length > 0) {
+    const tail = a.quasis[a.quasis.length - 1]?.value?.cooked ?? "";
+    return /[\\/]$/.test(tail) || (tail === "" && isSep(a.expressions[a.expressions.length - 1]));
+  }
+  return false;
 }
 
 export class TaintScope {
@@ -305,14 +529,118 @@ export class TaintScope {
    *  check it with a plain prefix (checks only). */
   guards = new Set<string>();
   checks = new Set<string>();
+  /** File-level constants made only of literals (lookup tables): indexing
+   *  one with tool input yields a fixed value, not the input. */
+  literalTables = new Set<string>();
+  /** Same-file functions that return an encoded URL (new URL(...) with
+   *  searchParams, URLSearchParams): their result can't break out of quotes.
+   *  Value: argument positions that pick the URL's base (must be clean). */
+  encoders = new Map<string, number[]>();
+  /** for (const p of list): properties of p that are literals in every
+   *  element of list, so p.cmd stays clean even if p.args carries input. */
+  cleanProps = new Map<string, Set<string>>();
+  /** Same-file helpers whose return value never carries their parameters. */
+  cleanReturners = new Set<string>();
+  /** Variables proven safe by a gate in this function: an `if` that throws
+   *  or returns unless resolve(...) startsWith(root + sep), or unless the
+   *  URL's hostname is in an allowlist (.has/.includes). */
+  strict = new Set<string>();
+  /** Same-file functions that return a strict boolean check of their first
+   *  argument (resolve(p).startsWith(ROOT + sep)): `if (!fn(x)) throw` gates x. */
+  strictCheckers = new Set<string>();
+  /** Which kind of sink is being looked for (some cleanings only apply to one). */
+  sinkKind?: string;
   constructor(public names: Set<string>, public paths: string[]) {}
 
-  /** A call whose result is clean: a sanitiser or strict guard, or
-   *  list.map(x => guard(x)). */
+  /** Finds strict gates in a function (call after propagate). */
+  collectStrictGates(fn: Node): void {
+    const unwrap = (x: Node | undefined): Node | undefined => {
+      let y = x;
+      while (y && (y.type === "AwaitExpression" || y.type === "TSAsExpression" || y.type === "TSNonNullExpression" || y.type === "ParenthesizedExpression")) y = y.argument ?? y.expression;
+      return y;
+    };
+    // The rejecting branch must always leave: `throw`/`return` itself, or as a
+    // top-level statement of its block (not inside a further `if`).
+    const exits = (s: Node | undefined): boolean =>
+      !!s && (s.type === "ThrowStatement" || s.type === "ReturnStatement" || (s.type === "BlockStatement" && (s.body ?? []).some((x: Node) => x.type === "ThrowStatement" || x.type === "ReturnStatement")));
+    const resolvedVar = (x: Node | undefined): string | undefined => {
+      if (x?.type !== "Identifier") return undefined;
+      const def = unwrap(this.defs.get(x.name));
+      const n = def?.type === "CallExpression" ? calleeName(def) : undefined;
+      return n && /^(resolve|realpath|realpathSync|normalize)$/.test(n) ? x.name : undefined;
+    };
+    walk(fn.body, (n) => {
+      if (n.type !== "IfStatement" || !exits(n.consequent)) return undefined;
+      walk(n.test, (c, parent) => {
+        if (c.type !== "CallExpression") return undefined;
+        // Only `if (!allowed(x)) throw` gates; `if (blocked(x)) throw` is a
+        // deny-list and proves nothing.
+        if (!(parent?.type === "UnaryExpression" && parent.operator === "!")) return undefined;
+        const name = calleeName(c);
+        // !full.startsWith(ROOT + sep)
+        if (name === "startsWith" && isSepSuffixed(c.arguments?.[0])) {
+          const v = resolvedVar(c.callee?.object);
+          if (v) this.strict.add(v);
+        }
+        // !isInsideRoot(p), where isInsideRoot returns such a check
+        if (c.callee?.type === "Identifier" && this.strictCheckers.has(c.callee.name)) {
+          const a = unwrap(c.arguments?.[0]);
+          if (a?.type === "Identifier") this.strict.add(a.name);
+        }
+        // !ALLOWED.has(u.hostname) / !HOSTS.includes(new URL(url).hostname)
+        if ((name === "has" || name === "includes") && c.arguments?.[0]) {
+          const a = unwrap(c.arguments[0]);
+          if ((a?.type === "MemberExpression" || a?.type === "OptionalMemberExpression") && !a.computed && (a.property?.name === "hostname" || a.property?.name === "host")) {
+            const obj = unwrap(a.object);
+            if (obj?.type === "Identifier") {
+              this.strict.add(obj.name);
+              const def = unwrap(this.defs.get(obj.name)) ?? undefined;
+              const src = def?.type === "NewExpression" && def.callee?.name === "URL" ? unwrap(def.arguments?.[0]) : undefined;
+              if (src?.type === "Identifier") this.strict.add(src.name);
+            } else if (obj?.type === "NewExpression" && obj.callee?.name === "URL" && unwrap(obj.arguments?.[0])?.type === "Identifier") {
+              this.strict.add(unwrap(obj.arguments[0])!.name);
+            }
+          }
+        }
+        return undefined;
+      });
+      return undefined;
+    });
+    // A checked value that's changed afterwards (u.hostname = ..., full = ...)
+    // proves nothing.
+    if (this.strict.size > 0) {
+      walk(fn.body, (n) => {
+        if (n.type !== "AssignmentExpression" && n.type !== "UpdateExpression") return undefined;
+        const target = n.type === "AssignmentExpression" ? n.left : n.argument;
+        const root = target?.type === "Identifier" ? target.name : memberPath(target)?.split(".")[0];
+        if (root) this.strict.delete(root);
+        return undefined;
+      });
+    }
+  }
+
+  /** Every piece of tool input in these sink arguments passed a strict gate. */
+  strictlyCovered(args: Node[]): boolean {
+    if (this.strict.size === 0) return false;
+    const used = new Set<string>();
+    for (const a of args) for (const id of this.taintedIdents(a)) used.add(id);
+    let viaPath = false;
+    for (const a of args) if (this.isTainted(a) && this.taintedIdents(a).size === 0) viaPath = true;
+    return used.size > 0 && !viaPath && [...used].every((u) => this.strict.has(u));
+  }
+
+  /** A call whose result is clean: a sanitiser or strict guard, an encoded
+   *  URL builder, a quote-escaping replace, or list.map(x => guard(x)). */
   private cleans(call: Node): boolean {
     const name = calleeName(call);
     if (!name) return false;
     if (SANITIZER.test(name) || this.guards.has(name)) return true;
+    if (call.callee?.type === "Identifier" && this.cleanReturners.has(name)) return true;
+    const baseParams = this.encoders.get(name);
+    if (baseParams && call.callee?.type === "Identifier" && baseParams.every((i) => !this.isTainted(call.arguments?.[i]))) return true;
+    // Escaping quotes only helps inside a quoted shell/PowerShell string: a
+    // path or URL with escaped quotes still goes wherever the input says.
+    if (this.sinkKind === "command-injection" && (name === "replace" || name === "replaceAll") && isQuoteEscape(call.arguments?.[0], call.arguments?.[1])) return true;
     if (name === "map" && isFunction(call.arguments?.[0])) {
       let body = call.arguments[0].body;
       if (body?.type === "BlockStatement" && body.body?.length === 1 && body.body[0].type === "ReturnStatement") body = body.body[0].argument;
@@ -361,6 +689,10 @@ export class TaintScope {
         }
       }
       if (n.type === "MemberExpression" || n.type === "OptionalMemberExpression") {
+        // TABLE[input]: the value comes from the table, not the input.
+        if (n.computed && n.object?.type === "Identifier" && this.literalTables.has(n.object.name)) return false;
+        // p.cmd where cmd is a literal in every element p was taken from.
+        if (!n.computed && n.object?.type === "Identifier" && this.cleanProps.get(n.object.name)?.has(n.property?.name)) return false;
         const mp = memberPath(n);
         if (mp && this.paths.some((p) => mp === p || mp.startsWith(p + "."))) {
           found = true;
@@ -394,11 +726,53 @@ export class TaintScope {
           }
         };
         if (n.type === "VariableDeclarator" && n.init && this.isTainted(n.init)) record(n.id, n.init);
-        if (n.type === "AssignmentExpression" && this.isTainted(n.right)) record(n.left, n.right);
+        // Destructuring tool input out of its parent object:
+        //   const { name, arguments: args } = request.params;
+        // only the properties that are (or contain) tool input become tainted,
+        // so `name` here stays clean.
+        else if (n.type === "VariableDeclarator" && n.id?.type === "ObjectPattern" && n.init) {
+          let init = n.init;
+          while (init && (init.type === "TSAsExpression" || init.type === "TSNonNullExpression" || init.type === "ParenthesizedExpression" || init.type === "AwaitExpression")) init = init.expression ?? init.argument;
+          const base = memberPath(init);
+          if (base) {
+            for (const prop of n.id.properties ?? []) {
+              const key = prop.type === "ObjectProperty" && !prop.computed ? (prop.key?.name ?? prop.key?.value) : undefined;
+              if (typeof key !== "string") continue;
+              const full = `${base}.${key}`;
+              if (this.paths.some((p) => full === p || full.startsWith(p + "."))) record(prop.value, init);
+              // Deeper paths stay paths: const { params } = request -> params.arguments
+              else for (const p of this.paths) if (p.startsWith(full + ".") && prop.value?.type === "Identifier") {
+                const rest = p.slice(full.length);
+                if (!this.paths.includes(prop.value.name + rest)) this.paths.push(prop.value.name + rest);
+              }
+            }
+          }
+        }
+        if (n.type === "AssignmentExpression" && this.isTainted(n.right)) {
+          record(n.left, n.right);
+          // obj.prop = input / obj[k] = input: the object now carries input.
+          let root = n.left;
+          while (root && (root.type === "MemberExpression" || root.type === "OptionalMemberExpression")) root = root.object;
+          if (root?.type === "Identifier" && root !== n.left) this.names.add(root.name);
+        }
         // for (const x of taintedList)
         if ((n.type === "ForOfStatement" || n.type === "ForInStatement") && this.isTainted(n.right)) {
           const left = n.left?.type === "VariableDeclaration" ? n.left.declarations?.[0]?.id : n.left;
           bindingNames(left, this.names);
+          // for (const p of [{ cmd: "mpv", args: [input] }, ...]): p.cmd is fixed.
+          const list = n.right?.type === "Identifier" ? this.defs.get(n.right.name) : n.right;
+          if (n.type === "ForOfStatement" && left?.type === "Identifier" && list?.type === "ArrayExpression") {
+            const props = literalPropsOfAll(list.elements ?? []);
+            // p.cmd = input inside the loop: that property isn't fixed any more.
+            walk(n.body, (m) => {
+              if (m.type === "AssignmentExpression" && m.left?.type === "MemberExpression" && m.left.object?.type === "Identifier" && m.left.object.name === left.name) {
+                if (m.left.computed) props.clear();
+                else props.delete(m.left.property?.name);
+              }
+              return undefined;
+            });
+            if (props.size > 0) this.cleanProps.set(left.name, props);
+          }
         }
         return undefined;
       });
@@ -533,12 +907,38 @@ export type ImportLoader = (fromRel: string, spec: string) => FileCtx | undefine
 
 const MAX_HOPS = 2;
 
+/** Object literals bound to a name in a file whose values include functions
+ *  (dispatch tables like `const handlers = { async run(args) {...} }`). */
+const tableCache = new WeakMap<FileCtx, Map<string, Map<string, Node>>>();
+function objectTables(file: FileCtx): Map<string, Map<string, Node>> {
+  let tables = tableCache.get(file);
+  if (tables) return tables;
+  tables = new Map();
+  walk(file.ast, (n) => {
+    if (n.type !== "VariableDeclarator" || n.id?.type !== "Identifier") return undefined;
+    let init = n.init;
+    while (init && (init.type === "TSAsExpression" || init.type === "TSSatisfiesExpression")) init = init.expression;
+    if (init?.type !== "ObjectExpression") return undefined;
+    const entries = new Map<string, Node>();
+    for (const p of init.properties ?? []) {
+      const key = p.computed ? undefined : (p.key?.name ?? p.key?.value);
+      if (typeof key !== "string") continue;
+      if (p.type === "ObjectMethod") entries.set(key, p);
+      else if (p.type === "ObjectProperty" && isFunction(p.value)) entries.set(key, p.value);
+    }
+    if (entries.size > 0) tables!.set(n.id.name, entries);
+    return undefined;
+  });
+  tableCache.set(file, tables);
+  return tables;
+}
+
 /**
  * Runs `matcher` over every call inside each tool handler, following tool
  * input into helper functions: same-file ones, and ones imported from other
  * files through relative imports (up to two hops).
  */
-export function findSinks(ctx: FileCtx, matcher: SinkMatcher, load?: ImportLoader): SinkHit[] {
+export function findSinks(ctx: FileCtx, matcher: SinkMatcher, load?: ImportLoader, sinkKind?: string): SinkHit[] {
   const hits: SinkHit[] = [];
   const visited = new Set<Node>();
   const text = (code: string, n: Node) => code.slice(n.start ?? 0, Math.min(n.end ?? 0, (n.start ?? 0) + 160)).replace(/\s+/g, " ");
@@ -556,17 +956,78 @@ export function findSinks(ctx: FileCtx, matcher: SinkMatcher, load?: ImportLoade
   };
 
   // Path guards each file can call: its own functions and imported ones.
-  const guardCache = new Map<FileCtx, { guards: Set<string>; checks: Set<string> }>();
+  const guardCache = new Map<FileCtx, { guards: Set<string>; checks: Set<string>; literalTables: Set<string>; encoders: Map<string, number[]>; cleanReturners: Set<string>; strictCheckers: Set<string> }>();
   const guardsFor = (file: FileCtx) => {
     let g = guardCache.get(file);
     if (g) return g;
-    g = { guards: new Set<string>(), checks: new Set<string>() };
+    g = { guards: new Set<string>(), checks: new Set<string>(), literalTables: literalTableNames(file.ast), encoders: urlEncoderNames(file.fns), cleanReturners: new Set<string>(), strictCheckers: new Set<string>() };
     const names = new Set([...file.fns.keys(), ...file.imports.keys()]);
     for (const name of names) {
       const target = resolveCallee(file, name);
       const kind = target && pathGuardKind(target.fn);
       if (kind === "strict") g.guards.add(name);
       else if (kind === "prefix") g.checks.add(name);
+    }
+    // Same-file helpers whose returns can't carry their parameters (they
+    // return table entries, constants, encoded values): calling one with tool
+    // input gives a clean value. Its body is still scanned for sinks.
+    for (const [name, f] of file.fns) {
+      if (name.startsWith("this.") || !(f.params?.length > 0)) continue;
+      const s = new TaintScope(new Set(), []);
+      for (const p of f.params) bindingNames(p, s.names);
+      s.guards = g.guards;
+      s.literalTables = g.literalTables;
+      s.encoders = g.encoders;
+      s.propagate(f);
+      const returns: Node[] = [];
+      walk(f.body, (n) => {
+        if (isFunction(n) && n !== f) return false;
+        if (n.type === "ReturnStatement" && n.argument) returns.push(n.argument);
+        return undefined;
+      });
+      if (f.body && f.body.type !== "BlockStatement") returns.push(f.body);
+      if (returns.length === 0) continue; // returns nothing useful; leave as is
+      // Conservative: a parameter used inside a callback in the return value
+      // (list.map(x => x + param)) counts as carried.
+      const viaCallback = (r: Node) => {
+        let hit = false;
+        walk(r, (n) => {
+          if (hit) return false;
+          if (isFunction(n)) walk(n.body, (m) => {
+            if (m.type === "Identifier" && s.names.has(m.name)) hit = true;
+            return undefined;
+          });
+          return undefined;
+        });
+        return hit;
+      };
+      if (returns.every((r) => !s.isTainted(r) && !viaCallback(r))) g.cleanReturners.add(name);
+      // A helper that strictly gates its input and returns it is a guard:
+      //   function checkedUrl(raw) { const u = new URL(raw); if (!ALLOWED.has(u.hostname)) throw ...; return u; }
+      //   function inside(p) { const full = path.resolve(ROOT, p); if (!full.startsWith(ROOT + path.sep)) throw ...; return full; }
+      else {
+        s.collectStrictGates(f);
+        // Returns the gated variable itself (or u.href / u.toString()).
+        const returnsGated = (r: Node) => {
+          let x = r;
+          while (x && (x.type === "AwaitExpression" || x.type === "TSAsExpression" || x.type === "ParenthesizedExpression")) x = x.argument ?? x.expression;
+          if (x?.type === "MemberExpression" && !x.computed && x.property?.name === "href") x = x.object;
+          if (x?.type === "CallExpression" && calleeName(x) === "toString") x = x.callee.object;
+          return x?.type === "Identifier" && s.strict.has(x.name);
+        };
+        if (s.strict.size > 0 && returns.every(returnsGated)) g.guards.add(name);
+        // Returns a strict boolean check of its input:
+        //   const isInside = (p) => path.resolve(ROOT, p).startsWith(ROOT + path.sep);
+        const resolvedExpr = (x: Node | undefined): boolean => {
+          let y = x;
+          while (y && (y.type === "AwaitExpression" || y.type === "ParenthesizedExpression")) y = y.argument ?? y.expression;
+          if (y?.type === "CallExpression") return /^(resolve|realpath|realpathSync|normalize)$/.test(calleeName(y) ?? "") && s.isTainted(y);
+          if (y?.type === "Identifier") return s.names.has(y.name) && resolvedExpr(s.defs.get(y.name));
+          return false;
+        };
+        const isCheck = (r: Node) => r?.type === "CallExpression" && calleeName(r) === "startsWith" && isSepSuffixed(r.arguments?.[0]) && resolvedExpr(r.callee?.object);
+        if (returns.every(isCheck)) g.strictCheckers.add(name);
+      }
     }
     guardCache.set(file, g);
     return g;
@@ -578,12 +1039,18 @@ export function findSinks(ctx: FileCtx, matcher: SinkMatcher, load?: ImportLoade
     const g = guardsFor(file);
     scope.guards = g.guards;
     scope.checks = g.checks;
+    scope.literalTables = g.literalTables;
+    scope.encoders = g.encoders;
+    scope.cleanReturners = g.cleanReturners;
+    scope.strictCheckers = g.strictCheckers;
+    scope.sinkKind = sinkKind;
     scope.propagate(fn);
+    scope.collectStrictGates(fn);
     const validatedSet = scope.validatedNames(fn);
     walk(fn.body, (n) => {
       if (n.type !== "CallExpression" && n.type !== "NewExpression") return;
       const m = matcher(n, scope, file.code);
-      if (m) {
+      if (m && !scope.strictlyCovered(n.arguments ?? [])) {
         hits.push({
           tool,
           sink: m.sink,
@@ -603,14 +1070,30 @@ export function findSinks(ctx: FileCtx, matcher: SinkMatcher, load?: ImportLoade
               ? `this.${n.callee.property?.type === "PrivateName" ? `#${n.callee.property.id?.name}` : n.callee.property?.name}`
               : undefined
           : undefined;
+      const follow = (target: { fn: Node; file: FileCtx }, toolName: string, viaName: string) => {
+        if (target.fn === fn) return;
+        const helperTaint = new Set<string>();
+        (n.arguments ?? []).forEach((a: Node, i: number) => {
+          if (scope.isTainted(a)) bindingNames(target.fn.params?.[i], helperTaint);
+        });
+        if (helperTaint.size > 0) scanFn(toolName, target.file, target.fn, new TaintScope(helperTaint, []), depth + 1, via ?? viaName);
+      };
       if (depth < MAX_HOPS && calleeKey) {
         const target = resolveCallee(file, calleeKey);
-        if (target && target.fn !== fn) {
-          const helperTaint = new Set<string>();
-          (n.arguments ?? []).forEach((a: Node, i: number) => {
-            if (scope.isTainted(a)) bindingNames(target.fn.params?.[i], helperTaint);
-          });
-          if (helperTaint.size > 0) scanFn(tool, target.file, target.fn, new TaintScope(helperTaint, []), depth + 1, via ?? calleeKey.replace(/^this\./, ""));
+        if (target) follow(target, tool, calleeKey.replace(/^this\./, ""));
+      }
+      // Dispatch tables: handlers[name](args) / handlers.run(args), where
+      // `handlers` is an object literal in this file. A computed key could be
+      // any entry, so every function in the table is followed, each under its
+      // own key as the tool name when called from a single CallTool handler.
+      else if (depth < MAX_HOPS && n.type === "CallExpression" && (n.callee?.type === "MemberExpression" || n.callee?.type === "OptionalMemberExpression") && n.callee.object?.type === "Identifier") {
+        const table = objectTables(file).get(n.callee.object.name);
+        if (table) {
+          const wanted = n.callee.computed ? undefined : n.callee.property?.name;
+          for (const [key, entry] of table) {
+            if (wanted && key !== wanted) continue;
+            follow({ fn: entry, file }, tool === "(CallTool handler)" ? key : tool, `${n.callee.object.name}.${key}`);
+          }
         }
       }
       return undefined;
