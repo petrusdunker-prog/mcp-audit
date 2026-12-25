@@ -117,14 +117,16 @@ Three scan modes:
     `AKIAABCDEFGH...`) are ignored (never for private keys, whose real
     bodies contain runs of `A`), and a Google key inside a Firebase web
     config is LOW, because Firebase web keys are public by design.
-  - Tool input flow (JS/TS). Parses the code (Babel) and follows each MCP
+  - Tool input flow (JS/TS, Python, Go). Parses JS/TS code (Babel) and follows each MCP
     tool's input, from `registerTool`, `server.tool` or a `CallToolRequestSchema`
     dispatcher (constant names and wrapped handlers included), through
     variables, same-file helpers, class methods (`this.x()`, `this.#x()`)
     and imported functions (two hops), to dangerous calls. Each finding has
     a confidence level, and a check on the input found first lowers its
-    severity but never hides it. Python tool files are reported as not yet
-    analysed.
+    severity but never hides it. Python (`@mcp.tool`
+    functions) and Go tool handlers are followed too, with a lighter
+    line-by-line read. Hand-written Python servers (no SDK) are reported as
+    not analysed.
     - Command injection: input reaching `exec`/`execSync`, `spawn` with
       `shell: true` or `spawn("sh", ["-c", ...])`, `execaCommand`, `eval`,
       `new Function` or `vm`, or choosing which program runs.
